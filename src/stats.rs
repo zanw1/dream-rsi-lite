@@ -29,6 +29,27 @@ fn default_confidence_tier() -> String {
     "calibrated".to_string()
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SequentialConfig {
+    pub alpha: f64,
+    pub beta: f64,
+    pub reject_below: Option<f64>,
+    pub nig_scale_c: f64,
+    pub min_promote_probes: usize,
+}
+
+impl Default for SequentialConfig {
+    fn default() -> Self {
+        Self {
+            alpha: 0.05,
+            beta: 0.05,
+            reject_below: None,
+            nig_scale_c: 1.2,
+            min_promote_probes: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum EvidenceState {
@@ -240,6 +261,140 @@ pub fn classify_evidence_sequential(
     planned_looks: usize,
 ) -> EvidenceState {
     classify_evidence_with_looks(samples, min_gain, noise, planned_looks.max(1))
+}
+
+/// Compute the always-valid Normal-Inverse-Gamma (NIG) confidence sequence
+/// halfwidth with a variance-inflation guard that drops an underestimated
+/// calibrated prior when empirical sample variance exceeds it.
+pub fn nig_confidence_sequence_halfwidth(
+    samples: &[f64],
+    cal_sigma_df: Option<(f64, usize)>,
+    c: f64,
+    alpha: f64,
+) -> Option<f64> {
+    if samples.is_empty()
+        || !c.is_finite()
+        || c <= 0.0
+        || !alpha.is_finite()
+        || samples.iter().any(|x| !x.is_finite())
+    {
+        return None;
+    }
+
+    let n = samples.len();
+    let nf = n as f64;
+    let mean = samples.iter().sum::<f64>() / nf;
+    let sse: f64 = samples
+        .iter()
+        .map(|x| {
+            let diff = x - mean;
+            diff * diff
+        })
+        .sum();
+
+    let (nu_eff, sig0) = match cal_sigma_df {
+        Some((cs, df))
+            if cs.is_finite()
+                && cs >= 0.0
+                && df > 0
+                && !(n >= 2 && (sse / (nf - 1.0)) > cs * cs) =>
+        {
+            (df as f64, cs)
+        }
+        _ => (0.0, 0.0),
+    };
+
+    let dof = nu_eff + nf;
+    let rn = 1.0 + nf * c * c;
+    let qn = (rn.sqrt() / alpha.clamp(1e-12, 0.5)).powf(2.0 / dof);
+    if !qn.is_finite() || qn >= rn {
+        return None;
+    }
+
+    let an = nu_eff * sig0 * sig0 + sse;
+    let hw_sq = (an / nf) * (qn - 1.0) / (1.0 - qn / rn);
+    Some(hw_sq.max(0.0).sqrt())
+}
+
+/// Classify sequential evidence via Variance-Adaptive SPRT (VA-SPRT) paired
+/// with an always-valid NIG confidence sequence, deterministic `d0` null anchor,
+/// and variance-inflation guard.
+pub fn classify_evidence_va_sprt(
+    samples: &[f64],
+    has_intraprobe_crn_df: bool,
+    min_gain: f64,
+    noise: Option<&NoiseModel>,
+    cfg: &SequentialConfig,
+) -> (EvidenceState, Option<f64>) {
+    if samples.is_empty() || samples.iter().any(|x| !x.is_finite()) {
+        return (EvidenceState::Unknown, None);
+    }
+
+    let n = samples.len();
+    let nf = n as f64;
+    let mean = samples.iter().sum::<f64>() / nf;
+    if noise.is_none() && n == 1 && !has_intraprobe_crn_df {
+        return (EvidenceState::Point { mean }, None);
+    }
+
+    let d0 = cfg.reject_below.unwrap_or_else(|| match noise {
+        Some(m) => min_gain - 1.5 * m.stdev.max(m.robust_sigma).max(1e-6),
+        None => 0.0_f64.min(min_gain - 1e-6),
+    });
+    let d1 = min_gain;
+
+    let sse: f64 = samples
+        .iter()
+        .map(|x| {
+            let diff = x - mean;
+            diff * diff
+        })
+        .sum();
+    let cal = noise.map(|m| (m.stdev.max(m.robust_sigma), m.n.saturating_sub(1).max(1)));
+    let inflated = cal.is_some_and(|(cs, _)| n >= 2 && (sse / (nf - 1.0)) > cs * cs);
+    let (nu_eff, sig2_eff) = if let Some((cs, df)) = cal {
+        if inflated {
+            (0.0, 0.0)
+        } else {
+            (df as f64, cs * cs)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+
+    let prior_ss = nu_eff * sig2_eff;
+    let ss0 = sse + nf * (mean - d0).powi(2);
+    let ss1 = sse + nf * (mean - d1).powi(2);
+    let dof = if nu_eff == 0.0 {
+        (nf - 1.0).max(1.0)
+    } else {
+        nu_eff + nf
+    };
+    let llr = if prior_ss + ss1 > 1e-15 && d1 > d0 {
+        0.5 * dof * ((prior_ss + ss0).max(1e-15) / (prior_ss + ss1)).ln()
+    } else {
+        0.0
+    };
+
+    let hw = nig_confidence_sequence_halfwidth(samples, cal, cfg.nig_scale_c, cfg.alpha)
+        .unwrap_or(f64::INFINITY);
+    let lower = mean - hw;
+    let upper = mean + hw;
+
+    let can_promote = n >= cfg.min_promote_probes || has_intraprobe_crn_df;
+    let alpha = cfg.alpha.clamp(1e-12, 0.5);
+    let beta = cfg.beta.clamp(1e-12, 0.5);
+    let b_hi = ((1.0 - beta) / alpha).ln();
+    let b_lo = (beta / (1.0 - alpha)).ln();
+
+    let state = if can_promote && llr >= b_hi && lower > d0 {
+        EvidenceState::Gain { mean, lower, upper }
+    } else if (n >= 2 || noise.is_some()) && (llr <= b_lo || upper < min_gain) {
+        EvidenceState::NoGain { mean, lower, upper }
+    } else {
+        EvidenceState::Inconclusive { mean, lower, upper }
+    };
+    (state, Some(llr))
 }
 
 fn classify_evidence_with_looks(
@@ -612,5 +767,99 @@ mod tests {
         let band_proxy = estimate_proxy_noise_from_task_distribution(&records, "task").unwrap();
         assert_eq!(band_proxy.confidence_tier, "low_confidence_proxy");
         assert_eq!(band_proxy.calibration_method, "task_distribution_proxy");
+    }
+
+    fn calibrated_sigma_one_noise() -> NoiseModel {
+        NoiseModel {
+            n: 30,
+            mean: 0.0,
+            stdev: 1.0,
+            robust_sigma: 1.0,
+            ci95_halfwidth: 0.37,
+            noise_band: 2.05,
+            source_task_id: Some("task".to_string()),
+            source_world_id: Some("world".to_string()),
+            source_candidate_id: Some("champ".to_string()),
+            calibration_method: "paired_replicates".to_string(),
+            confidence_tier: "calibrated".to_string(),
+        }
+    }
+
+    #[test]
+    fn va_sprt_conjunctive_gate_keeps_borderline_inconclusive_and_promotes_clear_gain() {
+        let noise = calibrated_sigma_one_noise();
+        let cfg = SequentialConfig::default();
+
+        // (a) [3.0, 3.1, 2.9] with cal_sig=1.0, n=30, min_gain=3.0 stays Inconclusive
+        let (borderline, llr_border) =
+            classify_evidence_va_sprt(&[3.0, 3.1, 2.9], false, 3.0, Some(&noise), &cfg);
+        assert!(llr_border.is_some());
+        assert!(
+            matches!(borderline, EvidenceState::Inconclusive { lower, .. } if lower <= 1.5),
+            "expected Inconclusive for borderline [3.0, 3.1, 2.9], got {borderline:?}"
+        );
+
+        // (b) [3.5, 3.6, 3.4] promotes to Gain with un-clamped [lower, upper]
+        let (clear, llr_clear) =
+            classify_evidence_va_sprt(&[3.5, 3.6, 3.4], false, 3.0, Some(&noise), &cfg);
+        assert!(llr_clear.unwrap() >= ((1.0 - cfg.beta) / cfg.alpha).ln());
+        assert!(
+            matches!(clear, EvidenceState::Gain { mean, lower, upper } if (mean - 3.5).abs() < 1e-9 && lower > 1.5 && lower < 3.0 && upper > 3.5),
+            "expected Gain with un-clamped CI for [3.5, 3.6, 3.4], got {clear:?}"
+        );
+    }
+
+    #[test]
+    fn va_sprt_single_probe_requires_abba_intraprobe_crn_df_to_promote() {
+        let noise = calibrated_sigma_one_noise();
+        let cfg = SequentialConfig::default();
+
+        // (c) n=1 without ABBA intraprobe CRN df cannot promote even at [8.0]
+        let (unpaired_single, llr_unpaired) =
+            classify_evidence_va_sprt(&[8.0], false, 3.0, Some(&noise), &cfg);
+        assert!(llr_unpaired.is_some());
+        assert!(
+            matches!(unpaired_single, EvidenceState::Inconclusive { .. }),
+            "single unpaired probe must not promote, got {unpaired_single:?}"
+        );
+
+        // (d) n=1 WITH has_intraprobe_crn_df=true promotes on clear gain
+        let (abba_single, llr_abba) =
+            classify_evidence_va_sprt(&[8.0], true, 3.0, Some(&noise), &cfg);
+        assert!(llr_abba.is_some());
+        assert!(
+            abba_single.is_confirmed_gain(),
+            "single ABBA probe with clear gain should promote, got {abba_single:?}"
+        );
+    }
+
+    #[test]
+    fn va_sprt_variance_inflation_guard_drops_prior_and_stays_inconclusive() {
+        let noise = calibrated_sigma_one_noise();
+        let cfg = SequentialConfig::default();
+
+        // (e) variance-inflated [10.0, -4.0] has sample variance 98 >> 1^2,
+        // so prior nu_eff drops to 0 and evidence stays Inconclusive.
+        assert!(nig_confidence_sequence_halfwidth(
+            &[10.0, -4.0],
+            Some((1.0, 29)),
+            cfg.nig_scale_c,
+            cfg.alpha
+        )
+        .is_none());
+
+        let (inflated, llr) =
+            classify_evidence_va_sprt(&[10.0, -4.0], false, 3.0, Some(&noise), &cfg);
+        assert!(
+            matches!(inflated, EvidenceState::Inconclusive { lower, upper, .. } if lower.is_infinite() && upper.is_infinite()),
+            "expected Inconclusive with infinite NIG CS under variance inflation, got {inflated:?}"
+        );
+        assert!(llr.unwrap().abs() < 0.2);
+
+        // Zero-variance uncalibrated rejection at d0 yields finite negative LLR and NoGain.
+        let (zero_var_rej, llr_zero) =
+            classify_evidence_va_sprt(&[0.0, 0.0], false, 3.0, None, &cfg);
+        assert!(llr_zero.unwrap().is_finite());
+        assert!(zero_var_rej.is_confirmed_no_gain());
     }
 }

@@ -3,7 +3,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{LedgerRecord, MechanismProvenance};
-use crate::stats::{calibrate_noise, NoiseModel};
+use crate::stats::NoiseModel;
+
+const CUSUM_K: f64 = 0.5;
+const CUSUM_H: f64 = 4.6;
+const EWMA_LAMBDA: f64 = 0.25;
+const EWMA_L: f64 = 2.90;
+const EWMA_PERSISTENCE_Z: f64 = 1.5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DriftReport {
@@ -21,6 +27,12 @@ pub struct GroupDrift {
     pub late_mean: Option<f64>,
     pub difference: Option<f64>,
     pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cusum_peak: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ewma_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onset_index: Option<usize>,
     pub status: DriftStatus,
     pub suggest_new_world: bool,
 }
@@ -30,6 +42,7 @@ pub struct GroupDrift {
 pub enum DriftStatus {
     Stable,
     DriftDetected,
+    TransientSpike,
     Insufficient,
 }
 
@@ -57,7 +70,7 @@ pub fn analyze_drift(records: &[LedgerRecord], noise: Option<&NoiseModel>) -> Dr
             }
         };
         for evaluation in &record.evaluations {
-            let Some(delta) = evaluation.resolved_delta() else {
+            let Some(delta) = evaluation.resolved_delta().filter(|v| v.is_finite()) else {
                 continue;
             };
             let day = evaluation
@@ -97,56 +110,84 @@ pub fn analyze_drift(records: &[LedgerRecord], noise: Option<&NoiseModel>) -> Dr
                 late_mean: None,
                 difference: None,
                 threshold: None,
+                cusum_peak: None,
+                ewma_z: None,
+                onset_index: None,
                 status: DriftStatus::Insufficient,
                 suggest_new_world: false,
             });
             continue;
         }
-        let split = observations.len() / 2;
-        let early: Vec<f64> = observations[..split]
-            .iter()
-            .map(|(_, value)| *value)
-            .collect();
-        let late: Vec<f64> = observations[split..]
-            .iter()
-            .map(|(_, value)| *value)
-            .collect();
-        let early_mean = mean(&early);
-        let late_mean = mean(&late);
+        let values: Vec<f64> = observations.iter().map(|(_, value)| *value).collect();
+        let split = values.len() / 2;
+        let early_mean = mean(&values[..split]);
+        let late_mean = mean(&values[split..]);
         let difference = late_mean - early_mean;
-        let early_sigma = calibrate_noise(&early)
-            .map(|model| model.stdev)
-            .unwrap_or(0.0);
-        let late_sigma = calibrate_noise(&late)
-            .map(|model| model.stdev)
-            .unwrap_or(0.0);
-        let sample_se = (early_sigma.powi(2) / early.len() as f64
-            + late_sigma.powi(2) / late.len() as f64)
-            .sqrt();
-        let calibrated_se = noise
-            .map(|model| model.stdev * (1.0 / early.len() as f64 + 1.0 / late.len() as f64).sqrt())
-            .unwrap_or(0.0);
-        let se = sample_se.max(calibrated_se);
-        let statistical_threshold = 1.96 * se;
-        let threshold = noise
-            .map(|model| statistical_threshold.max(model.noise_band))
-            .unwrap_or(statistical_threshold);
-        let detected = threshold.is_finite() && difference.abs() > threshold;
+
+        // Anchor baseline mu_0 from an initial reference prefix so positive-mean
+        // frozen champions never false-trigger against noise.mean == 0.
+        let m0 = values.len().div_ceil(3).clamp(2, 8);
+        let prefix = &values[..m0];
+        let mu0 = median(prefix);
+        let sigma0 = match noise {
+            Some(model) => model.stdev.max(model.robust_sigma).max(1e-6),
+            None => robust_prefix_sigma(prefix, mu0),
+        };
+
+        let mut c_pos = 0.0_f64;
+        let mut c_neg = 0.0_f64;
+        let mut cusum_peak = 0.0_f64;
+        let mut z_ewma = mu0;
+        let mut max_ewma_ratio = 0.0_f64;
+        let mut ewma_ratio_last = 0.0_f64;
+        let mut onset_index: Option<usize> = None;
+
+        for (idx, &x_t) in values.iter().enumerate() {
+            let t = (idx + 1).min(100_000) as i32;
+            let z_t = (x_t - mu0) / sigma0;
+            c_pos = (c_pos + z_t - CUSUM_K).max(0.0);
+            c_neg = (c_neg - z_t - CUSUM_K).max(0.0);
+            cusum_peak = cusum_peak.max(c_pos).max(c_neg);
+
+            z_ewma = EWMA_LAMBDA * x_t + (1.0 - EWMA_LAMBDA) * z_ewma;
+            let sigma_zt = sigma0
+                * ((EWMA_LAMBDA / (2.0 - EWMA_LAMBDA)) * (1.0 - (1.0 - EWMA_LAMBDA).powi(2 * t)))
+                    .sqrt();
+            let ewma_ratio = (z_ewma - mu0).abs() / sigma_zt.max(1e-9);
+            max_ewma_ratio = max_ewma_ratio.max(ewma_ratio);
+            ewma_ratio_last = ewma_ratio;
+
+            if onset_index.is_none() && (c_pos > CUSUM_H || c_neg > CUSUM_H || ewma_ratio > EWMA_L)
+            {
+                onset_index = Some(idx);
+            }
+        }
+
+        let triggered = cusum_peak > CUSUM_H || max_ewma_ratio > EWMA_L;
+        let (status, suggest_new_world) = if triggered {
+            if ewma_ratio_last > EWMA_PERSISTENCE_Z {
+                (DriftStatus::DriftDetected, true)
+            } else {
+                (DriftStatus::TransientSpike, false)
+            }
+        } else {
+            (DriftStatus::Stable, false)
+        };
+
         groups.push(GroupDrift {
             task_id,
             group_id,
-            observations: observations.len(),
+            observations: values.len(),
             temporal_positions,
             early_mean: Some(early_mean),
             late_mean: Some(late_mean),
             difference: Some(difference),
-            threshold: Some(threshold),
-            status: if detected {
-                DriftStatus::DriftDetected
-            } else {
-                DriftStatus::Stable
-            },
-            suggest_new_world: detected,
+            threshold: Some(CUSUM_H),
+            cusum_peak: Some(cusum_peak),
+            ewma_z: Some(ewma_ratio_last),
+            onset_index,
+            status,
+            suggest_new_world,
         });
     }
 
@@ -164,6 +205,37 @@ pub fn analyze_drift(records: &[LedgerRecord], noise: Option<&NoiseModel>) -> Dr
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Compute the median of a non-empty finite slice.
+fn median(values: &[f64]) -> f64 {
+    debug_assert!(!values.is_empty());
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    }
+}
+
+/// Estimate prefix dispersion via the maximum of sample stdev and MAD-scaled sigma.
+fn robust_prefix_sigma(prefix: &[f64], mu0: f64) -> f64 {
+    let prefix_mean = mean(prefix);
+    let stdev = if prefix.len() >= 2 {
+        let variance = prefix
+            .iter()
+            .map(|value| (value - prefix_mean).powi(2))
+            .sum::<f64>()
+            / (prefix.len() - 1) as f64;
+        variance.sqrt()
+    } else {
+        0.0
+    };
+    let deviations: Vec<f64> = prefix.iter().map(|value| (value - mu0).abs()).collect();
+    let mad_sigma = 1.4826 * median(&deviations);
+    stdev.max(mad_sigma).max(1e-6)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -215,5 +287,86 @@ mod tests {
         let records = vec![repeated("a", "w1", 1, &[0.0, 0.1, -0.1, 0.0])];
         let report = analyze_drift(&records, None);
         assert_eq!(report.groups[0].status, DriftStatus::Insufficient);
+    }
+
+    fn unit_noise() -> NoiseModel {
+        NoiseModel {
+            n: 30,
+            mean: 0.0,
+            stdev: 1.0,
+            robust_sigma: 1.0,
+            ci95_halfwidth: 0.37,
+            noise_band: 2.05,
+            source_task_id: Some("task".to_string()),
+            source_world_id: Some("world".to_string()),
+            source_candidate_id: Some("champ".to_string()),
+            calibration_method: "paired_replicates".to_string(),
+            confidence_tier: "calibrated".to_string(),
+        }
+    }
+
+    #[test]
+    fn detects_sustained_two_sigma_shift_even_below_single_sample_noise_band() {
+        let noise = unit_noise();
+        let records = vec![
+            repeated("a", "w1", 1, &[0.0, 0.1, -0.1, 0.0]),
+            repeated("b", "w2", 2, &[2.0, 2.0, 2.0, 2.0]),
+        ];
+        let report = analyze_drift(&records, Some(&noise));
+        assert_eq!(report.groups.len(), 1);
+        let g = &report.groups[0];
+        assert_eq!(g.status, DriftStatus::DriftDetected);
+        assert!(g.suggest_new_world);
+        assert!(g.cusum_peak.unwrap() > CUSUM_H);
+        assert!(g.ewma_z.unwrap() > EWMA_PERSISTENCE_Z);
+        assert!(g.onset_index.is_some());
+    }
+
+    #[test]
+    fn classifies_recovered_thermal_burst_as_transient_spike() {
+        let noise = unit_noise();
+        let records = vec![
+            repeated("a", "w1", 1, &[0.0, 0.1, -0.1, 0.0]),
+            repeated("b", "w2", 2, &[5.0, 5.0]),
+            repeated("c", "w3", 3, &[0.0, 0.1, -0.1, 0.0, 0.0, 0.0]),
+        ];
+        let report = analyze_drift(&records, Some(&noise));
+        assert_eq!(report.groups.len(), 1);
+        let g = &report.groups[0];
+        assert_eq!(g.status, DriftStatus::TransientSpike);
+        assert!(!g.suggest_new_world);
+        assert!(g.cusum_peak.unwrap() > CUSUM_H);
+        assert!(g.ewma_z.unwrap() <= EWMA_PERSISTENCE_Z);
+        assert_eq!(g.onset_index, Some(4));
+    }
+
+    #[test]
+    fn stable_positive_mean_champion_does_not_false_trigger_against_zero_mean_noise() {
+        let noise = unit_noise();
+        let records = vec![
+            repeated("a", "w1", 1, &[5.0, 5.2, 4.8, 5.1]),
+            repeated("b", "w2", 2, &[4.9, 5.1, 5.0, 4.8]),
+        ];
+        let report = analyze_drift(&records, Some(&noise));
+        assert_eq!(report.groups.len(), 1);
+        let g = &report.groups[0];
+        assert_eq!(g.status, DriftStatus::Stable);
+        assert!(!g.suggest_new_world);
+        assert!(g.onset_index.is_none());
+    }
+
+    #[test]
+    fn detects_sustained_downward_two_sigma_shift() {
+        let noise = unit_noise();
+        let records = vec![
+            repeated("a", "w1", 1, &[0.0, 0.1, -0.1, 0.0]),
+            repeated("b", "w2", 2, &[-2.0, -2.0, -2.0, -2.0]),
+        ];
+        let report = analyze_drift(&records, Some(&noise));
+        let g = &report.groups[0];
+        assert_eq!(g.status, DriftStatus::DriftDetected);
+        assert!(g.suggest_new_world);
+        assert!(g.cusum_peak.unwrap() > CUSUM_H);
+        assert!(g.ewma_z.unwrap() > EWMA_PERSISTENCE_Z);
     }
 }
