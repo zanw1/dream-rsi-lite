@@ -268,7 +268,7 @@ fn quantile(sorted: &[f64], probability: f64) -> Option<f64> {
 }
 
 /// Split worlds per task by earliest day/round and keep later worlds untouched.
-fn split_worlds_chronologically(
+pub(crate) fn split_worlds_chronologically(
     records: &[LedgerRecord],
     train_fraction: f64,
 ) -> (
@@ -357,7 +357,7 @@ fn world_order(records: &[LedgerRecord]) -> WorldOrder {
     }
 }
 
-fn permute_outcomes(records: &[LedgerRecord], seed: u64) -> Vec<LedgerRecord> {
+pub(crate) fn permute_outcomes(records: &[LedgerRecord], seed: u64) -> Vec<LedgerRecord> {
     let mut output = records.to_vec();
     let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (index, record) in output.iter().enumerate() {

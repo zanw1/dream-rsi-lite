@@ -8,17 +8,17 @@
 - 历史中既有继续深化的孩子，也有完全新开的路线族；
 - 需要减少重复阅读、重复路线和噪声带复测。
 
-## 典型流程
+## 典型每日闭环
 
-1. pi 读取 `dream-rsi brief` 生成的短状态包。
-2. pi 需要细节时用 `dream-rsi show --candidate-id`，不重读整份历史。
-3. pi 提交候选时填写 `mechanism.signature / intervention_point / core_operator`、`route_family_id`、`parent_id` 和 `artifact_hash`。
-4. 运行前用 `dream-rsi admit` 做 schema、血缘、确定性重复和 fuzzy review 硬门。
-5. 新候选先做低成本评估；落进噪声带的候选追加配对评估。
-6. 用 `dream-rsi calibrate` 估计当前机器的噪声，并用 `append` 追加完成评估的记录。
-7. 用 `dream-rsi replay --noise-model --cost-config` 离线比较控制器；用 `backtest` 做时序 holdout 和置换负控制。
-8. 用 `dream-rsi drift` 检查冻结 champion 是否发生测量漂移；偏移时新开 `world_id`。
-9. 只有新世界中的真实结果才进入下一轮控制器选择；改变 pi 上下文形态仍必须在线 A/B。
+1. 代理（如 `pi`）只读取 `dream-rsi brief` 生成的四区有界纯事实状态包（不注入 `rounds.md` 全文或语义方向处方）。
+2. 需要回查具体证据时调用 `dream-rsi show --candidate-id <id>`。
+3. 提交候选时填写 `mechanism.signature / intervention_point / core_operator`、`route_family_id`、`parent_id` 和 `artifact_hash`。
+4. 真实评估前执行 `dream-rsi admit` 做 schema、血缘、确定性重复与中英文近重复复核（退出码 `0/3/2`）。
+5. 评测完成后用 `dream-rsi append` 追加带 usage 向量和 SHA-256 链的 canonical 记录。
+6. 运行 `dream-rsi calibrate` 标定冻结基线噪声，并用 `dream-rsi triage` 裁决 `promote / confirm / repair / park / reject`，超上限噪声带候选强制 `park`。
+7. 定期运行 `dream-rsi drift` 检查冻结基线是否偏移；出现 `drift_detected` 时新建 `world_id`。
+8. 运行 `dream-rsi dream` / `replay` / `backtest` 做 prefix-only 参数化寻优、时序留出、置换负控制与下轮宽度规划。
+9. 只有新世界中的真实结果才进入下一轮控制器选择；改变代理上下文形态仍必须在线做 A/B 或 switchback。
 
 ## 不适合
 
@@ -31,8 +31,7 @@
 ## 噪声带协议
 
 - 先用与当前冠军相同的代码反复跑，标定 `noise.json`；
-- 候选均值减去 95% 置信区间半宽后仍高于最小改进阈值，才算确认增益；
-- 候选均值加上 95% 置信区间半宽后仍低于阈值，才算确认无增益；
-- 其余标为 `inconclusive`，可追加有限次数确认；
-- 达到最大复测次数仍不确定，应标记为 parked，而不是“淘汰”或“无望”。
-
+- 按计划查看次数 `max_confirmations + 1` 做 Bonferroni 精确 Student-t 调整；
+- 下界高于 `min_gain` 才判 `promote`（确认增益），上界低于 `min_gain` 才判 `reject`（确认无增益）；
+- 其余判 `confirm` 并追加有限次数配对评估；
+- 达到最大复测次数仍不确定，强制 `park` 停测，而不是“淘汰”或无限消耗探针。

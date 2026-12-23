@@ -368,21 +368,59 @@ pub fn normalize_text(input: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Split a mechanism description into comparable lexical tokens.
+/// Split a mechanism description into comparable lexical tokens, emitting
+/// adjacent character bigrams for contiguous CJK runs so Chinese descriptions
+/// without spaces remain searchable.
 pub fn tokens(input: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
-    let mut current = String::new();
+    let mut latin_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_latin = |buf: &mut String, out: &mut std::collections::BTreeSet<String>| {
+        if !buf.is_empty() {
+            out.insert(std::mem::take(buf));
+        }
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut std::collections::BTreeSet<String>| {
+        if buf.len() == 1 {
+            out.insert(buf[0].to_string());
+        } else if buf.len() >= 2 {
+            for window in buf.windows(2) {
+                let mut bigram = String::with_capacity(window[0].len_utf8() + window[1].len_utf8());
+                bigram.push(window[0]);
+                bigram.push(window[1]);
+                out.insert(bigram);
+            }
+        }
+        buf.clear();
+    };
+
     for character in input.chars().flat_map(char::to_lowercase) {
-        if character.is_alphanumeric() {
-            current.push(character);
-        } else if !current.is_empty() {
-            out.insert(std::mem::take(&mut current));
+        if is_cjk(character) {
+            flush_latin(&mut latin_buf, &mut out);
+            cjk_buf.push(character);
+        } else if character.is_alphanumeric() {
+            flush_cjk(&mut cjk_buf, &mut out);
+            latin_buf.push(character);
+        } else {
+            flush_latin(&mut latin_buf, &mut out);
+            flush_cjk(&mut cjk_buf, &mut out);
         }
     }
-    if !current.is_empty() {
-        out.insert(current);
-    }
+    flush_latin(&mut latin_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut out);
     out
+}
+
+/// Match CJK unified ideographs and common extension blocks.
+fn is_cjk(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
 }
 
 /// Deterministic content-derived identifier suitable for local ledger rows.
@@ -501,6 +539,25 @@ mod tests {
                 parent: "parent".to_string(),
                 child: "child".to_string()
             })
+        );
+    }
+
+    #[test]
+    fn tokens_preserves_ascii_words_and_generates_cjk_bigrams() {
+        let english = tokens("Cache-Trie Prefetch v2");
+        assert!(english.contains("cache"));
+        assert!(english.contains("trie"));
+        assert!(english.contains("prefetch"));
+        assert!(english.contains("v2"));
+
+        let left = tokens("用哈希表做增量去重");
+        let right = tokens("哈希表增量去重优化");
+        let intersection = left.intersection(&right).count() as f64;
+        let union = left.union(&right).count() as f64;
+        let jaccard = intersection / union;
+        assert!(
+            jaccard > 0.4,
+            "expected CJK bigram Jaccard > 0.4, got {jaccard:.3} ({left:?} vs {right:?})"
         );
     }
 }

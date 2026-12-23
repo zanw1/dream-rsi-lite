@@ -70,7 +70,7 @@ pub fn calibrate_noise(samples: &[f64]) -> Result<NoiseModel> {
         .map(|value| (value - median_value).abs())
         .collect();
     let robust_sigma = 1.4826 * median(&deviations);
-    let critical = critical_95(n - 1);
+    let critical = student_t_critical(n - 1, 0.05);
     let ci95_halfwidth = critical * stdev / (n as f64).sqrt();
     let noise_band = mean.abs() + critical * stdev;
 
@@ -130,18 +130,32 @@ fn classify_evidence_with_looks(
     } else {
         None
     };
-    let adjusted_z = normal_quantile(1.0 - 0.025 / planned_looks as f64);
-    let (sigma, critical) = match (sample_stdev, noise.map(|model| model.stdev)) {
-        (Some(sample), Some(calibrated)) if sample >= calibrated => {
-            (Some(sample), critical_95(n - 1) + adjusted_z - 1.96)
+    let two_sided_alpha = 0.05 / planned_looks as f64;
+    let calibrated = noise.map(|model| {
+        (
+            model.stdev.max(model.robust_sigma),
+            model.n.saturating_sub(1).max(1),
+        )
+    });
+    let chosen = match (sample_stdev, calibrated) {
+        (Some(sample), Some((cal_sigma, _))) if sample >= cal_sigma => Some((
+            sample,
+            t_or_normal_critical((n - 1).max(1), two_sided_alpha),
+        )),
+        (Some(_), Some((cal_sigma, cal_df))) => {
+            Some((cal_sigma, t_or_normal_critical(cal_df, two_sided_alpha)))
         }
-        (Some(_), Some(calibrated)) => (Some(calibrated), adjusted_z),
-        (Some(sample), None) => (Some(sample), critical_95(n - 1) + adjusted_z - 1.96),
-        (None, Some(calibrated)) => (Some(calibrated), adjusted_z),
-        (None, None) => (None, adjusted_z),
+        (Some(sample), None) => Some((
+            sample,
+            t_or_normal_critical((n - 1).max(1), two_sided_alpha),
+        )),
+        (None, Some((cal_sigma, cal_df))) => {
+            Some((cal_sigma, t_or_normal_critical(cal_df, two_sided_alpha)))
+        }
+        (None, None) => None,
     };
 
-    let Some(sigma) = sigma else {
+    let Some((sigma, critical)) = chosen else {
         return EvidenceState::Point { mean };
     };
     let halfwidth = critical * sigma / (n as f64).sqrt();
@@ -220,27 +234,147 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// Return a two-sided 95% Student-t critical value for small samples.
-fn critical_95(degrees_of_freedom: usize) -> f64 {
-    match degrees_of_freedom {
-        1 => 12.706,
-        2 => 4.303,
-        3 => 3.182,
-        4 => 2.776,
-        5 => 2.571,
-        6 => 2.447,
-        7 => 2.365,
-        8 => 2.306,
-        9 => 2.262,
-        10 => 2.228,
-        11 => 2.201,
-        12 => 2.179,
-        13 => 2.160,
-        14 => 2.145,
-        15 => 2.131,
-        16..=20 => 2.086,
-        21..=30 => 2.042,
-        _ => 1.96,
+/// Use the normal limit for very large degrees of freedom and exact Student-t
+/// quantiles otherwise.
+fn t_or_normal_critical(degrees_of_freedom: usize, two_sided_alpha: f64) -> f64 {
+    let alpha = two_sided_alpha.clamp(1e-12, 0.999_999);
+    if degrees_of_freedom >= 1000 {
+        normal_quantile(1.0 - alpha / 2.0)
+    } else {
+        student_t_critical(degrees_of_freedom, alpha)
+    }
+}
+
+/// Compute the exact two-sided Student-t critical value `t_{df, 1 - alpha/2}`
+/// without external statistical dependencies.
+pub fn student_t_critical(degrees_of_freedom: usize, two_sided_alpha: f64) -> f64 {
+    let df = degrees_of_freedom.max(1);
+    let alpha = two_sided_alpha.clamp(1e-12, 0.999_999);
+    if df == 1 {
+        return 1.0 / (std::f64::consts::FRAC_PI_2 * alpha).tan();
+    }
+    if df == 2 {
+        let one_minus = 1.0 - alpha;
+        return (2.0 * one_minus * one_minus / (alpha * (2.0 - alpha))).sqrt();
+    }
+
+    let df_f = df as f64;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    while two_sided_t_pvalue(hi, df_f) > alpha && hi < 1e9 {
+        hi *= 2.0;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if two_sided_t_pvalue(mid, df_f) > alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Two-sided Student-t survival probability `P(|T_df| >= t)` via the
+/// regularized incomplete beta function.
+fn two_sided_t_pvalue(t: f64, df: f64) -> f64 {
+    let x = df / (df + t * t);
+    regularized_incomplete_beta(df * 0.5, 0.5, x)
+}
+
+/// Regularized incomplete beta function `I_x(a, b)` using Lanczos `ln_gamma`
+/// and Lentz's continued fraction with symmetry transformation.
+fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_bt = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln();
+    let bt = ln_bt.exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betacf(b, a, 1.0 - x) / b
+    }
+}
+
+/// Modified Lentz continued fraction for the incomplete beta function.
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    const MAX_ITERS: usize = 200;
+    const EPS: f64 = 1e-14;
+    const FPMIN: f64 = 1e-300;
+
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0_f64;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+
+    for m in 1..=MAX_ITERS {
+        let mf = m as f64;
+        let m2 = 2.0 * mf;
+        let aa_even = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa_even * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_even / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+
+        let aa_odd = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa_odd * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_odd / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() <= EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// Lanczos approximation (g=7, 9 coefficients) to `ln(Gamma(z))` for `z > 0`.
+fn ln_gamma(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let g = 7.0_f64;
+    if z < 0.5 {
+        std::f64::consts::PI.ln() - (std::f64::consts::PI * z).sin().ln() - ln_gamma(1.0 - z)
+    } else {
+        let z = z - 1.0;
+        let mut x = COEFFS[0];
+        for (index, coeff) in COEFFS.iter().enumerate().skip(1) {
+            x += coeff / (z + index as f64);
+        }
+        let t = z + g + 0.5;
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
     }
 }
 
@@ -292,5 +426,27 @@ mod tests {
         assert!(matches!(sequential, EvidenceState::Inconclusive { .. }));
         assert!((normal_quantile(0.975) - 1.96).abs() < 0.001);
         assert!((normal_quantile(1.0 - 0.025 / 3.0) - 2.394).abs() < 0.01);
+    }
+
+    #[test]
+    fn exact_student_t_critical_matches_standard_tables() {
+        let cases = [
+            (1, 0.05, 12.706),
+            (1, 0.05 / 3.0, 38.188),
+            (2, 0.05, 4.303),
+            (2, 0.05 / 3.0, 7.649),
+            (5, 0.05, 2.571),
+            (5, 0.05 / 3.0, 3.534),
+            (10, 0.05, 2.228),
+            (10, 0.05 / 3.0, 2.870),
+            (100, 0.05, 1.984),
+        ];
+        for (df, alpha, expected) in cases {
+            let actual = student_t_critical(df, alpha);
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "df={df}, alpha={alpha}: expected {expected}, got {actual}"
+            );
+        }
     }
 }

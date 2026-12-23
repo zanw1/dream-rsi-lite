@@ -7,12 +7,14 @@ pub mod brief;
 pub mod chain;
 pub mod cost;
 pub mod dedup;
+pub mod dream;
 pub mod drift;
 pub mod intake;
 pub mod legacy;
 pub mod model;
 pub mod replay;
 pub mod stats;
+pub mod triage;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};

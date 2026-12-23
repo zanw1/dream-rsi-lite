@@ -1,299 +1,239 @@
 # dream-rsi-lite
 
-面向“单题、跨多轮持续优化”的 Rust 工具：把尝试历史写成可审计账本，用噪声感知、prefix-only 的方式比较探索策略，并给 pi 生成有界状态包。
+面向**单题、跨多天持续优化**场景的 Rust 命令行工具：将探索历史固化为可审计账本，用**事实状态包 + 准入去重硬门 + 序贯噪声带裁决 + prefix-only 离线回放与规划**协同 `pi` 等编程代理，避免每轮重读全量摘要、重复提相似路线与反复复测噪声带。
 
-方法来源：*Dream-RSI: Recursive Self-Improvement through Evolving Worlds*（arXiv:2609.14858，官方代码 `google-research/dream-rsi`）。本项目是独立实现，不复用上游代码；它复用“历史作为回放世界 / 优化探索控制器”的思想，并补上旧版缺失的账本、去重和噪声语义。
+[![Rust 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Schema v2](https://img.shields.io/badge/ledger-schema%20v2-green.svg)](docs/SCHEMA.md)
 
-## v2 改变了什么
+---
 
-旧版把 671 行平表按轮截断，存在几个会直接误导策略的问题：
+## 背景与解决的问题
 
-- `unknown` 增益被当成 `0`，提取失败会被误判成平台期；
-- 只把“整轮跳过”算漏检，`cap=2` 截掉已提交候选仍显示 0 漏检；
-- 没有父节点、机制身份、重复测量和真实成本；
-- `rounds.md` 全文仍进入 agent 上下文，重复路线与噪声复测无法被硬约束。
+在针对单一难题连续数天、上百轮迭代的优化流程中，把不断膨胀的 `rounds.md` 摘要和「已淘汰路线清单」每轮全量喂给编程代理（如 `pi`），通常会出现三类系统性效率损耗：
 
-当前 Rust v2 的约束：
+1. **上下文膨胀与反复重读**：每轮重新加载历史全文，关键实验事实淹没在长文本中，且容易把缺失测量值误判为 `0` 或平台期。
+2. **相似路线重复探索**：换名或改写参数后再次提出相同机制；纯靠提示词嘱咐代理“别重复”缺乏硬约束。
+3. **探针在噪声带反复空转**：单次测量难以区分真实改进与随机波动，缺少统一的标定噪声带与确认次数上限，也缺少漂移识别与按天 `world_id` 隔离。
 
-1. 缺失值保留为 `null` / 空样本，不伪造为 0。
-2. 每个候选有稳定 `candidate_id`、可空的 `parent_id`、`route_family_id`、机制来源和结构化评估列表。
-3. 漏检按候选级检查；任何已提交候选只要没被揭示就计漏检，部分截断也算。
-4. 有重复评估时用平均值与 95% 区间判断 `gain` / `no_gain` / `inconclusive`；没有噪声模型时单次测量只标为 `point`。
-5. 连续确认使用按计划查看次数做 Bonferroni 调整的临界值，避免反复查看后仍宣称固定样本 95% 区间。
-6. 控制器只能读取已揭示前缀和动作结构，不能读取未揭示候选的分数、提交标记或失败结果。
-7. `admit` 在任何真实运行前检查 schema、父节点、内容 hash、显式机制签名和近重复；只有确定性身份证据自动拒绝，模糊相似默认进入人工复核。
-8. 导入和追加使用 SHA-256 记录链；完整评估必须通过 `append` 增加，不再靠原地改写历史行。
-9. `brief` 命令把完整历史压成有界状态包；完整证据按 `candidate_id` 回查，不再要求 pi 每轮读完整摘要。
+`dream-rsi-lite` 将上述职责拆分为可复现的确定性组件：
 
-## 构建
+| 痛点 | 工具中的职责边界 | 对应命令 |
+|---|---|---|
+| 每轮重读 `rounds.md` 全文 | 确定性、有硬字节上限、零处方偏置的四区状态包 + 按需证据回查 | `brief` / `show` |
+| 重复提出相同或近重复路线 | 确定性内容/签名硬拒 + 中英文（CJK 2-gram）近重复复核审查 | `admit` / `dedup` |
+| 探针反复复测噪声带 | 配对噪声标定 + 精确 Student-t Bonferroni 序贯裁决（到上限强制 `park`） | `calibrate` / `triage` |
+| 盲目早停漏掉高价值候选 | 候选级严格漏检守门 + prefix-only 回放 + 参数化策略离线寻优与下轮规划 | `replay` / `dream` / `backtest` |
+| 跨天基准静默漂移与账本损坏 | 冻结基线漂移检测 + SHA-256 记录链追加与全量校验 | `drift` / `append` / `validate` / `audit` |
 
-需要 Rust 1.87 或更新版本。
+---
+
+## 方法论与官方 Dream-RSI 的关系
+
+本项目受 [*Dream-RSI: Recursive Self-Improvement through Evolving Worlds*](https://arxiv.org/abs/2609.14858)（ICLR 2027，官方仓库 [`google-research/dream-rsi`](https://github.com/google-research/dream-rsi)，官网 [dream-rsi.com](https://www.dream-rsi.com)）启发，为**独立 Rust 实现**，未复制上游代码，亦未引入受 AGPL-3.0 约束的 SimpleTES 任务文件。
+
+| 维度 | 官方 `google-research/dream-rsi` | `dream-rsi-lite` |
+|---|---|---|
+| **核心定位** | 跨轮迭代重写探索策略代码（`TraceEnv` + `heuristic_search` + `plan_grid`），优化预算分配与并行度 | 面向单题多日迭代的轻量 CLI 闭环：账本、去重、噪声裁决、prefix-only 回放与有界上下文 |
+| **历史注入策略** | 论文 §5.1 / Fig. 5 消融显示：将历史总结为语义方向指导（`GUIDANCE=1`）在 Fixed 与 Dream-RSI 下**均一致跑输**无指导基线（过约束多线程多样性） | **`brief` 只输出纯事实索引**（无未来方向处方），完整证据由 `show --candidate-id` 按需读取 |
+| **重复路线控制** | 依赖探索 prompt 与语义提取器事后汇总 | 跑前 `admit` 硬门：确定性 `artifact_hash` / 显式签名自动 `reject`；中英文近重复默认 `review`（防误杀） |
+| **噪声与复测控制** | 假设任务评测单次可得标量分（无方差/CI 建模） | `calibrate` 估计噪声；`triage` 使用精确 Student-t Bonferroni 序贯区间，超上限强制 `park` |
+| **离线做梦与验证** | `AUC - λ * parallel_penalty` 评分，在线部署新策略 | 同精神目标函数 + 候选级提交漏检硬门 + 严格 prefix-only（禁止读取 `submitted`）+ 时序留出与置换/Holm 负控制 |
+| **代理与成本适配** | 内置 Gemini / Claude / Codex 适配器，以尝试数计费 | 代理无关 CLI（可直接挂接 `pi`）；记录原始 token/cache/output/eval/GPU/墙钟向量与版本化价格表 |
+
+---
+
+## 工作流与架构
+
+```mermaid
+flowchart LR
+    L[("hash-chained\nledger.v2.jsonl")] --> B["brief\n(四区有界状态包)"]
+    B --> PI["pi / 编程代理\n提出候选"]
+    B -.按需回查.-> SH["show\n(单候选父/子/评估)"]
+    L --> SH
+    PI --> AD["admit\n(allow=0 / review=3 / reject=2)"]
+    AD -->|allow| EV["固定 evaluator 评测\n(+ 配对重复/usage)"]
+    EV --> AP["append\n(fsync + SHA-256 链)"]
+    AP --> L
+    L --> TR["triage\n(promote/confirm/park/reject/repair)"]
+    L --> DR["drift\n(偏移则新开 world_id)"]
+    L --> DM["dream / replay / backtest\n(时序留出 + 置换检验 + 下轮规划)"]
+    DM --> B
+```
+
+关键工程不变量：
+
+- **缺失值保持缺失**：`unknown` / `null` 增益保留为 `null`，不伪造为 `0`，不触发平台或早停。
+- **严格 prefix-only**：回放控制器只能看到已揭示节点的数值结果与合法动作的结构元数据，不能读取未揭示分数、失败结果或事后 `submitted` 标签。
+- **精确小样本序贯统计**：双侧 Student-t 临界值使用闭式解（`df=1, 2`）与正则化不完全 Beta 函数（`df>=3`）计算，并按计划查看次数 `max_confirmations + 1` 做 Bonferroni 调整。
+- **候选级提交漏检硬门**：只要任一 `submitted: true` 候选未被揭示（含部分截断如 `cap=2`），即判定 `guard=fail`。
+- **确定性身份优先**：只有 `artifact_hash` 或显式 `mechanism.signature` 精确碰撞触发自动 `reject`；词法 Jaccard（英文词 + CJK 相邻 2-gram）仅召回 `review`。
+
+---
+
+## 安装与构建
+
+环境要求：Rust **1.87** 或更新版本。
 
 ```bash
+git clone https://github.com/zanw1/dream-rsi-lite.git
+cd dream-rsi-lite
 cargo build --release
 cargo test
 ```
 
-二进制位于 `target/release/dream-rsi`。
-
-## 快速使用
-
-### 1. 导入旧版平表
-
-```bash
-dream-rsi import \
-  /path/to/attempts.jsonl \
-  --output ledger.v2.jsonl
-```
-
-导入保持以下事实不变：
-
-- 数值增益写入 `evaluations[].delta`；
-- `gain_pct: "unknown"` 变成没有数值 delta 的评估记录；
-- 缺失父节点写成 `parent_id: null`，并在 `migration_notes` 里记录；
-- 没有日期的记录不会被补造 `day_index`；
-- 旧版 `probe` 名只作为低置信 `legacy_name` 机制签名，不冒充显式机制。
-
-`import` 会在导出的每条记录上写入 `seq / prev_hash / record_hash`。`validate` 会检查连续序号和 SHA-256 链，`audit` 会报告 `Valid / Unhashed / Invalid`。
-
-完整评估完成后，用 `append` 追加单条 canonical 记录；它会验证父关系、重复 ID 和链位置，并调用 `fsync`：
-
-```bash
-dream-rsi append ledger.v2.jsonl evaluated-record.json \
-  --actor pi \
-  --recorded-at 2026-12-23T09:00:00Z
-```
-
-`append` 不接受已损坏的 hash chain；旧版未加链文件应先 `import` 一次。
-
-### 2. 审计数据质量
-
-```bash
-dream-rsi audit ledger.v2.jsonl
-dream-rsi audit ledger.v2.jsonl --json
-```
-
-在现有 671 行回放账上，审计结果为：
-
-```text
-candidates:                671
-tasks / worlds:            13 / 13
-recorded / expected rounds: 212 / 403 (191 missing)
-known / missing candidates: 262 / 409
-submitted candidates:      3
-candidate replicates:      0
-linked parents:            0
-```
-
-这些警告会进入输出：409 个未知增益、191 个缺失轮、没有重复测量、没有父节点。
-
-### 3. 运行严格回放
-
-```bash
-dream-rsi replay ledger.v2.jsonl
-dream-rsi replay ledger.v2.jsonl --json
-```
-
-内置策略：
-
-| 策略 | 用途 |
-|---|---|
-| `fixed` | 固定全宽，揭示每一轮全部候选 |
-| `cap-2` | 每轮最多两个候选，用来检验部分截断漏检 |
-| `adaptive-point` | 用单次数值点估计做自适应，仅用于兼容旧数据诊断 |
-| `adaptive-cautious` | 仅在确认增益/确认无增益时改变平台状态；未确认和缺失都保持中性 |
-| `early-stop` | 强早停基线，用来暴露高价值候选遗漏 |
-
-回放同时在 5 个 beta 值上运行，按冻结世界的质量-成本前沿 AUC 减并行惩罚计算 `score`。没有正增益的可评分世界不会被硬塞成负分平均。详细口径见 `docs/METHOD.md`。
-
-`guard` 列是提交级硬门：只有账本里存在 `submitted` 标签且策略没有漏掉任何已提交候选时才是 `pass`；没有提交标签时显示 `n/a`，不能据此宣称“零漏检”。
-
-在现有 671 行账上，`cap-2` 会明确报告：
-
-```text
-submitted misses: cand94pread@r94[jsonl-groupby]
-```
-
-这正是旧实现因“只看整轮 skip”而漏报的部分截断案例。
-
-### 4. 时序留出与置换负控制
-
-```bash
-dream-rsi backtest ledger.v2.jsonl \
-  --train-fraction 0.7 \
-  --permutations 200 \
-  --seed 42
-```
-
-`backtest` 做两件事：
-
-- 每个 task 按最早 `day_index → round → world_id` 排序，前面的 world 用于选择控制器，后面的 world 只做测试；
-- 在每个 world 内打乱 `delta` 和 `submitted` 标签，重复运行全部策略，输出相对 `fixed` 的真实优势、零分布均值/95 分位、原始 p 值和 Holm 校正 p 值。
-
-时序 holdout 不足两个 world 时不会伪造结论，而是明确报 `n/a` 与警告。只有一个 world 的旧 671 行账因此不能通过这项检查。
-
-漂移检查：
-
-```bash
-dream-rsi drift ledger.v2.jsonl --noise-model noise.json
-```
-
-它按显式 `artifact_hash`（缺失时退回显式 mechanism signature）比较早期和后期重复测量。明确偏移会给出 `drift_detected` 并建议新建 `world_id/world_version`；只有一个时间点或样本不足时报 `insufficient`。
-
-### 5. 标定噪声并启用确认策略
-
-同一候选需要有至少两次配对评估。输入可以是 canonical ledger：
-
-```bash
-dream-rsi calibrate ledger.v2.jsonl \
-  --candidate-id <same-code-repeated-id> \
-  --output noise.json
-
-dream-rsi replay ledger.v2.jsonl --noise-model noise.json
-```
-
-噪声模型保存：
-
-- 样本数、均值、样本标准差；
-- MAD 稳健标准差；
-- 95% 区间半宽；
-- 标定得到的噪声带。
-
-`adaptive-cautious` 默认对每个候选最多追加 2 次 confirmation；达到上限后仍落在噪声带中的结果保持 `inconclusive`，不再继续消耗探针。可用 `replay --max-confirmations N` 调整。
-
-重复评估应保存为同一候选的多个 `evaluations[]`，每个样本有唯一 `id`、自己的 `round`，最好有配对 `seed`、`value`、`baseline_value`。只给一个候选估噪声时，应重复运行同一份代码/基线，而不是重复抽取不同候选。
-
-成本可以按真实 usage 重算，而不是只用固定的 `cost_units`：
-
-```json
-{
-  "input_token_weight": 0.000003,
-  "cache_read_input_weight": 0.0000003,
-  "output_token_weight": 0.000015,
-  "eval_call_weight": 0,
-  "wall_second_weight": 0,
-  "gpu_second_weight": 0.00002,
-  "fallback_cost_unit_weight": 1,
-  "unit_scale": 1,
-  "price_table_id": "provider-2026-12",
-  "as_of": "2026-12-23",
-  "require_complete_usage": true
-}
-```
-
-```bash
-dream-rsi replay ledger.v2.jsonl --cost-config costs.json
-dream-rsi backtest ledger.v2.jsonl --cost-config costs.json
-```
-
-有 usage 字段时按非缓存输入、缓存读取、输出、计费 evaluation call、GPU 秒和可选的墙钟影子价格计算；没有 usage 时回退到 `cost_units × fallback_cost_unit_weight`。`require_complete_usage=true` 会拒绝缺失任何已加权字段的账本，防止把缺失静默当成 0。墙钟时间通常更适合当延迟护栏；如与 GPU 时间重叠，不要把两者都当成实际账单重复相加。
-
-### 6. 准入硬门与去重审查
-
-真实评估前先运行：
-
-```bash
-dream-rsi admit ledger.v2.jsonl candidate.json \
-  --near-threshold 0.85 \
-  --output admission.json
-```
-
-退出码和状态：
-
-- `0 / allow`：身份、父关系和签名检查通过；
-- `3 / review`：存在同世界近重复，需要人工或独立裁决；
-- `2 / reject`：schema、父关系、确定性内容 hash、显式签名或 `--strict-near` 硬门失败。
-
-自动拒绝只接受确定性证据。token Jaccard 只用于召回和复核；`--strict-near` 只有在本地标注集证明零误杀后才应开启。`admission.json` 保存规则版本、阈值、匹配 ID 和原因。
-
-离线审查已有历史：
-
-```bash
-dream-rsi dedup ledger.v2.jsonl --threshold 0.7
-dream-rsi dedup ledger.v2.jsonl --threshold 0.7 --json
-```
-
-去重分两层：
-
-- 规范化后的显式 `mechanism.signature` 完全相同：直接列组；
-- 机制名称、描述、标签的 token Jaccard 相似度超过阈值：列为复核对。
-
-相似度只用于审查，不会自动删除记录或永久禁止某方向。正式 ledger 应填真实机制签名，不要依赖旧版 `probe` 名。
-
-### 7. 给 pi 的有界状态包
-
-```bash
-dream-rsi brief ledger.v2.jsonl --task my-task --max-families 12 --max-bytes 12000
-dream-rsi brief ledger.v2.jsonl --task my-task --noise-model noise.json
-```
-
-状态包只包含：
-
-- `schema_version`、`ledger_digest` 和是否发生路线族截断；
-- 世界版本数、候选数、最新轮次；
-- 最佳观测候选及其样本数/证据状态；
-- 最多 N 个未退役路线族及稳定 `candidate_id`；
-- 精确重复组数量；
-- 缺失值与噪声模型警告。
-
-完整历史保留在 ledger 中。需要查看具体证据时按需检索：
-
-```bash
-dream-rsi show ledger.v2.jsonl --candidate-id <candidate-id>
-dream-rsi show ledger.v2.jsonl --candidate-id <candidate-id> --json
-```
-
-`show` 只返回该候选、父节点、直接子节点和全部 evaluation，不把整份历史重新塞回上下文。退役路线不逐条展开，只给计数；需要复活某条路线时，再由具体修复假设触发证据检索。
-
-Markdown 状态包受 `--max-bytes` 硬字节上限约束，截断时写入显式 `[truncated by max_bytes]`；`--json` 保留完整结构化报告，适合程序处理，不应重新全文灌给模型。
-
-## canonical 记录
-
-最小数据契约见 `docs/SCHEMA.md`，仓库附带一份合成样例 `examples/sample_ledger.jsonl`。
-
-核心约束：
-
-- 所有数值必须有限；
-- 每个候选至少有一条 evaluation 记录；
-- 新世界必须使用新 `world_id`；同一世界内 `parent_id` 必须能解析到已有候选；
-- 缺失增益使用 `delta: null`，不得写 0；
-- `submitted: true` 表示该候选进入过正式提交，不是“看起来不错”。
-
-## 验证
-
-当前测试覆盖：
-
-- legacy 缺失增益不会变成 0；
-- 部分截断已提交候选会被计漏检；
-- 缺失值不会触发平台/早停；
-- 校准后的重复评估能够区分 gain、no-gain、inconclusive；
-- 噪声带中的候选会在后续轮次进入确认动作；
-- 状态包保持有界并隐藏退役族明细；
-- 候选详情按需返回父节点、子节点和原始 evaluation；
-- 严格 schema、父节点倒序和重复 candidate ID 会被拒绝；
-- 导入/追加生成 SHA-256 记录链，篡改会被 `validate` 检出；
-- 准入 gate 自动拒绝精确重复，fuzzy 近重复默认只进入 review；
-- usage 权重成本、时序 holdout、置换/Holm 负控制和 champion 漂移；
-- CLI 导入、审计、回放和噪声标定的端到端路径。
+编译产物位于 `target/release/dream-rsi`。如需检查代码规范：
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test
 ```
 
-## 边界
+---
 
-- 回放只能覆盖账本里已经发生的候选；它不能预测新提示或新上下文会生成什么新路线。
-- 改变 pi 的提示、工具或记忆形态会改变候选分布，必须做在线 A/B，不能仅靠旧 trace 回放判定收益。
-- 当前策略是诊断基线，不是经过长期线上验证的生产控制器。上线前应使用时序留出世界、标签置换和时间序列对照。
-- 旧数据没有重复评估、父节点和时间戳。`import` 会如实保留这些缺口，因此旧账上的任何“零漏检/省多少探针”结论都必须注明口径。
-- hash chain 能发现意外损坏和局部改写，但不能防能重写整条链的本地恶意用户；更强威胁模型需要外部签名/检查点。
-- `submitted` 仍是导入的证据标签，不是独立发布系统回执；高保证场景应由外部系统写入或签名。
-- 当前权威存储仍是 JSONL 快照，`show` 会加载整账；规模很大时应迁移到索引化 SQLite/CAS 存储。
+## 快速开始
 
-## 许可与归属
+### 路线 A：直接体验自带的多世界噪声基准
 
-代码使用 MIT License。方法归属见 `LICENSE` 末尾和 `docs/METHOD.md`。官方 Dream-RSI 使用 Apache-2.0；从 SimpleTES 下载的部分官方任务文件另受 AGPL-3.0 约束，本项目没有引入这些任务文件。
+仓库附带 3 天连续世界、27 条完整 usage 与 SHA-256 链的合成基准 `examples/multi_world_noisy_ledger.jsonl`（含中文机制描述、噪声带确认/挂起、修复位与第 3 天基线漂移）及配套价格表 `examples/sample_cost_config.json`：
 
-调研来源和设计取舍见 `docs/RESEARCH.md`。
+```bash
+BIN=./target/release/dream-rsi
+LEDGER=examples/multi_world_noisy_ledger.jsonl
+COSTS=examples/sample_cost_config.json
+
+# 1. 校验记录链与数据完整性
+$BIN validate "$LEDGER"
+$BIN audit "$LEDGER"
+
+# 2. 用冻结基线标定重复测量噪声
+$BIN calibrate "$LEDGER" --candidate-id kv-d1-champ --output /tmp/noise.json
+
+# 3. 跑后裁决（promote / confirm / repair / park / reject）
+$BIN triage "$LEDGER" --noise-model /tmp/noise.json
+
+# 4. 生成给 pi 的四区有界状态包（默认硬上限 12000 字节）
+$BIN brief "$LEDGER" --noise-model /tmp/noise.json --max-families 12 --max-retired 8
+
+# 5. 按需回查单个候选及其父子与原始评估
+$BIN show "$LEDGER" --candidate-id kv-d1-paged
+
+# 6. 带噪声模型与真实 usage 成本的严格回放、离线寻优、回测与漂移检测
+$BIN replay "$LEDGER" --noise-model /tmp/noise.json --cost-config "$COSTS"
+$BIN dream "$LEDGER" --noise-model /tmp/noise.json --cost-config "$COSTS" --permutations 200 --seed 42
+$BIN backtest "$LEDGER" --noise-model /tmp/noise.json --cost-config "$COSTS" --permutations 200 --seed 42
+$BIN drift "$LEDGER" --noise-model /tmp/noise.json
+```
+
+### 路线 B：导入旧版平表账本并接入日常 `pi` 循环
+
+```bash
+# 一次性导入旧版平表（自动保留 unknown->null、parent->null 并盖 SHA-256 链）
+$BIN import /path/to/attempts.jsonl --output ledger.v2.jsonl
+$BIN audit ledger.v2.jsonl
+
+# 每轮开始：仅将有界 brief 喂给 pi
+$BIN brief ledger.v2.jsonl --task my-task --max-families 12 --max-retired 8 --max-bytes 12000 --noise-model noise.json
+
+# 跑前准入：exit 0=allow, exit 3=review, exit 2=reject
+$BIN admit ledger.v2.jsonl candidate.json --near-threshold 0.85 --output admission.json
+
+# 评测完成后追加（校验父关系、唯一 ID、hash 链并 fsync）
+$BIN append ledger.v2.jsonl evaluated-record.json --actor pi --recorded-at 2026-12-23T09:00:00Z
+```
+
+---
+
+## CLI 命令参考
+
+| 子命令 | 作用 | 关键选项 |
+|---|---|---|
+| `import <in> -o <out>` | 将旧版平表或未加链 JSONL 转换为带 SHA-256 链的 v2 账本 | `-o/--output` |
+| `append <ledger> <record>` | 校验不变量并原子追加单条已完成评估记录（`fsync`） | `--actor`、`--recorded-at` |
+| `validate <ledger>` | 校验 schema v2、父子血缘与 SHA-256 连续链 | — |
+| `audit <ledger>` | 审计缺失增益、缺轮、重复度、复测与血缘覆盖率 | `--min-gain`、`--json` |
+| `brief <ledger>` | 渲染四区纯事实有界状态包（无语义推荐偏置） | `--task`、`--max-families`、`--max-retired`、`--max-confirmations`、`--max-bytes`、`--noise-model`、`--json` |
+| `show <ledger>` | 返回指定候选的父节点、直接子节点与全部原始 evaluation | `--candidate-id`、`--json` |
+| `admit <ledger> <cand>` | 跑前硬门：schema、父关系、内容 hash、签名与近重复审查 | `--near-threshold`、`--strict-near`、`--output`、`--json` |
+| `dedup <ledger>` | 离线检查精确签名组与中英文高相似复核对 | `--threshold`、`--json` |
+| `calibrate <ledger>` | 由同一代码的配对重复评估标定噪声模型（`noise.json`） | `--candidate-id`、`-o/--output` |
+| `triage <ledger>` | 序贯噪声带裁决：`promote` / `confirm` / `repair` / `park` / `reject` / `needs_calibration` / `unknown` / `already_submitted` | `--task`、`--candidate-id`、`--min-gain`、`--max-confirmations`、`--noise-model`、`--json` |
+| `replay <ledger>` | 运行 5 个内置 prefix-only 策略基线并检查候选级漏检 | `--min-gain`、`--workers`、`--parallelism-penalty`、`--max-confirmations`、`--cost-config`、`--noise-model`、`--json` |
+| `dream <ledger>` | 12 组参数化策略网格离线寻优，含时序 holdout、置换 p 值与下轮规划 | `--task`、`--train-fraction`、`--permutations`、`--seed`、`--fallback-width`、`--hard-max-width`、`--cost-config`、`--noise-model`、`-o/--output`、`--json` |
+| `backtest <ledger>` | 时序留出选优 + world 内标签置换与 Holm 多重校正负控制 | `--train-fraction`、`--permutations`、`--seed`、`--cost-config`、`--noise-model`、`--json` |
+| `drift <ledger>` | 比较同一 `artifact_hash`/显式机制早晚测量，检测环境漂移 | `--noise-model`、`--json` |
+
+`admit` 退出码约定：`0` = `allow`，`3` = `review`（需人工/独立裁决），`2` = `reject`（确定性冲突或启用 `--strict-near`）。
+
+---
+
+## 回放实验与基准结果
+
+### 实验 A：671 行真实历史平表（只读导入，13 场 / 212 记录轮 / 403 期望轮）
+
+`audit` 实测数据质量缺口：`409/671` 条缺失数值增益（保持 `null`）、`191` 个整数轮缺失、`0` 条重复测量、`0` 条父子链接、`0` 条显式机制、`3` 条 `submitted` 标签。
+
+`replay` 结果（无噪声模型、默认单位成本、`default_beta=0.5`）：
+
+| 策略 | score | worlds | probes | cost | guard | miss-submit | miss-high |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | -0.0183 | 9 | 671 | 671.0 | `pass` | 0 | 0 |
+| `cap-2` | 0.3492 | 9 | 370 | 370.0 | **`fail`** | **1** | 5 |
+| `adaptive-point` | 0.2136 | 9 | 577 | 577.0 | `pass` | 0 | 0 |
+| `adaptive-cautious` | -0.0183 | 9 | 671 | 671.0 | `pass` | 0 | 0 |
+| `early-stop` | 0.2556 | 9 | 428 | 428.0 | **`fail`** | **1** | 2 |
+
+- `cap-2` 与 `early-stop` 均漏掉被部分截断的已提交候选 `cand94pread@r94[jsonl-groupby]`；旧版仅统计整轮跳过，因而误报“零漏检”。
+- `backtest`（`permutations=200, seed=42`）：因每场仅 1 个未版本化 world，`train=13 / test=0`，时序 holdout 不可用；各非 `fixed` 策略相对 `fixed` 的置换检验 Holm 校正均不显著（`cap-2`: `p_raw=0.0597, p_holm=0.2388`；`adaptive-point`: `p_raw=0.3383, p_holm=0.6766`；`early-stop`: `p_raw=0.0647, p_holm=0.2388`）。
+- `dream`（`permutations=200, seed=42`）：明确降级为 `in_sample_only`，按提交守门淘汰了得分更高但漏检的 `n2-rn-c2-cd0`（`0.2273, fail`），选中 `n2-rn-c3-cd0`（`train=0.2136, 564 probes, pass, p_val=0.3234`），并显式发出样本内诊断与不显著警告。
+- `triage --task jsonl-groupby`：正确将全部 85 条单样本候选标记为 `needs_calibration`（2 条 `unknown`、1 条 `already_submitted`），不编造确认结论。
+- `brief` 正确识别 `subset-sum` 高达 `34.5%` 的重复签名率，并在 `jsonl-groupby` / `subset-sum` 上为处于 `rejected` 状态的最高分记录标注 `[rejected]` 且展示淘汰族索引。
+
+### 实验 B：自带多世界噪声合成基准（`examples/multi_world_noisy_ledger.jsonl`）
+
+1 个任务 `kv-cache-opt`、3 个连续天世界（`world-day-1/2/3`）、27 条带 SHA-256 链记录（24 条含配对重复、4 条父子链、5 条 `submitted`、27 条显式机制与完整 usage 成本）。
+
+- `calibrate --candidate-id kv-d1-champ`：`n=4, stdev=0.2449, robust_sigma=0.2224, ci95_halfwidth=0.3898, noise_band=0.7795`。
+- `triage` 裁决分布：`promote=1`（`paged-arena-v2`）、`confirm=2`（`chunk-hash-index` 剩 1 次、`hybrid-lru-sink` 剩 2 次）、`repair=1`（`paged-table-guard-fix`）、`park=3`（`swap-overlap-window`、`int8-kv-quant` 与第 3 天漂移的 `champ-baseline`）、`reject=14`、`unknown=1`、`already_submitted=5`。
+- `replay`（含噪声模型与 `sample_cost_config.json`）：
+
+| 策略 | score | worlds | probes | cost | guard | miss-submit | miss-high |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fixed` | -0.0224 | 3 | 27 | 1.2 | `pass` | 0 | 0 |
+| `cap-2` | 0.1421 | 3 | 21 | 0.9 | **`fail`** | **2** | 4 |
+| `adaptive-point` | -0.0224 | 3 | 27 | 1.2 | `pass` | 0 | 0 |
+| `adaptive-cautious` | -0.0190 | 3 | 32 | 1.4 | `pass` | 0 | 0 |
+| `early-stop` | -0.0224 | 3 | 27 | 1.2 | `pass` | 0 | 0 |
+
+- `dream`（`chronological_holdout`: `train=2, test=1, perms=200`）：选中 `n2-r4-c2-cd0`（`train=-0.0194, test=-0.0182, vs_fixed=+0.0068, tr_grd=pass, te_grd=pass, p_val=0.6766`），同时诚实警告小样本尚未击败置换零分布。
+- `backtest`（`perms=200`）：训练集选中 `adaptive-cautious`，测试集 `test_delta_vs_fixed=+0.0068, submission_guard_on_test=pass`（`p_raw=0.6716, p_holm=1.0000`）。
+- `drift`：检出冻结基线 `artifact:sha256:champ-v0`（`n=12, times=3`）从早期均值 `-0.017` 偏移至后期 `1.683`（`DriftDetected`），建议新开 `world_id`。
+- `admit` 中文近重复实测：对描述为 `分块哈希前缀索引缓存优化重复上下文命中` 的新候选，与 `kv-d2-chunk-hash` 算出 CJK 2-gram Jaccard `0.500`，在 `--near-threshold 0.4` 下返回 `Review`（退出码 `3`）。
+
+> [!NOTE]
+> 以上实验 A 与实验 B 的数值均由本仓库 `target/release/dream-rsi` 实测产出；由于实验 A 每场仅 1 个 world 且无复测、实验 B 为 27 条合成基准，**两者均未证明跨天在线泛化优势**，线上策略切换前应继续积累多日真实世界并执行在线 A/B 或 switchback 对照。
+
+---
+
+## 文档与规范
+
+- [docs/SCHEMA.md](docs/SCHEMA.md)：Ledger v2 JSONL 字段语义、成本向量与校验不变量。
+- [docs/METHOD.md](docs/METHOD.md)：精确 Student-t 序贯区间、prefix-only 回放、参数化 `dream` 规划、`triage` 状态机与评分口径。
+- [docs/RESEARCH.md](docs/RESEARCH.md)：官方 Dream-RSI 一手核查、去重/统计/漂移/成本/记忆架构文献依据与取舍。
+- [SCENARIOS.md](SCENARIOS.md)：适用场景、不适用边界与日常操作闭环。
+
+---
+
+## 局限与非声明边界
+
+- **历史回放是诊断性的，不是因果证明**：改变喂给 `pi` 的提示词或上下文形态会改变候选生成分布，旧账无法预测新分布，必须通过在线 A/B 或 switchback 验证。
+- **JSONL hash chain 的威胁模型**：可检测意外损坏与局部改写，但无法防御能重写整条链的本地恶意篡改；更高保证场景需外部签名检查点。
+- **权威存储规模**：当前为全量加载 JSONL 快照，尚未迁移到索引化 SQLite/CAS 事件库；大规模长期账本建议分片或后续引入 SQLite。
+- **词法去重边界**：CJK 2-gram + 英文词 Jaccard 用于召回复核，不是 embedding 或 AST 级的 Type-4 功能等价检测器；`--strict-near` 仅应在本地标注集验证误杀率后启用。
+- **`submitted` 标签来源**：目前由账本记录声明，而非独立发布系统的签名回执。
+
+---
+
+## 许可证与归属
+
+本项目代码采用 [MIT License](LICENSE)。方法灵感来自 *Dream-RSI: Recursive Self-Improvement through Evolving Worlds*（arXiv:2609.14858，官方代码 `google-research/dream-rsi`，Apache-2.0）。本项目未包含任何来自 SimpleTES（AGPL-3.0）的任务文件。

@@ -424,4 +424,26 @@ mod tests {
         );
         assert_eq!(decision.status, AdmissionStatus::Review, "{decision:?}");
     }
+
+    #[test]
+    fn chinese_near_duplicate_triggers_review() {
+        let mut existing = current_test_record("old-zh", "哈希表增量去重");
+        existing.mechanism.signature = Some("hash-dedup-incremental".to_string());
+        existing.mechanism.description = Some("用哈希表做增量去重".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+
+        let mut candidate = intake("哈希表增量去重优化", Origin::New);
+        candidate.mechanism.signature = Some("hash-dedup-incremental-opt".to_string());
+        candidate.mechanism.description = Some("哈希表增量去重优化".to_string());
+        let decision = decide_admission(
+            &[existing],
+            &candidate,
+            &AdmissionPolicy {
+                near_threshold: 0.4,
+                strict_near: false,
+            },
+        );
+        assert_eq!(decision.status, AdmissionStatus::Review, "{decision:?}");
+        assert!(!decision.near_matches.is_empty());
+    }
 }

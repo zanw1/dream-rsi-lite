@@ -148,6 +148,7 @@ fn brief_produces_a_bounded_agent_packet() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Exploration state packet"));
     assert!(stdout.contains("route-a"));
+    assert!(stdout.contains("Retired / Saturated Mechanism Index"));
     assert!(stdout.contains("retired families hidden"));
 }
 
@@ -374,4 +375,282 @@ fn brief_enforces_a_hard_byte_limit() {
     assert!(output.status.success());
     assert!(output.stdout.len() <= 220);
     assert!(String::from_utf8_lossy(&output.stdout).contains("[truncated by max_bytes]"));
+}
+
+#[test]
+fn triage_distinguishes_promote_confirm_park_reject_and_repair() {
+    let directory = tempdir().unwrap();
+    let ledger = directory.path().join("ledger.jsonl");
+    let noise = directory.path().join("noise.json");
+    let noise_model = serde_json::json!({
+        "n": 30,
+        "mean": 0.0,
+        "stdev": 1.0,
+        "robust_sigma": 1.0,
+        "ci95_halfwidth": 0.37,
+        "noise_band": 2.05,
+        "source_task_id": "task",
+        "source_world_id": "world",
+        "source_candidate_id": "champ"
+    });
+    fs::write(&noise, serde_json::to_string(&noise_model).unwrap()).unwrap();
+
+    let rows = vec![
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "win", "task_id": "task", "world_id": "world",
+            "round": 1, "name": "win", "route_family_id": "f-win",
+            "mechanism": {"signature": "win", "provenance": "explicit"},
+            "evaluations": [
+                {"id":"w0","delta":8.0,"cost_units":1.0},
+                {"id":"w1","delta":8.2,"cost_units":1.0},
+                {"id":"w2","delta":7.9,"cost_units":1.0}
+            ]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "mid1", "task_id": "task", "world_id": "world",
+            "round": 1, "name": "mid1", "route_family_id": "f-mid1",
+            "mechanism": {"signature": "mid1", "provenance": "explicit"},
+            "evaluations": [{"id":"m0","delta":3.2,"cost_units":1.0}]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "mid3", "task_id": "task", "world_id": "world",
+            "round": 1, "name": "mid3", "route_family_id": "f-mid3",
+            "mechanism": {"signature": "mid3", "provenance": "explicit"},
+            "evaluations": [
+                {"id":"p0","delta":3.0,"cost_units":1.0},
+                {"id":"p1","delta":3.1,"cost_units":1.0},
+                {"id":"p2","delta":2.9,"cost_units":1.0}
+            ]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "bad", "task_id": "task", "world_id": "world",
+            "round": 1, "name": "bad", "route_family_id": "f-bad",
+            "mechanism": {"signature": "bad", "provenance": "explicit"},
+            "evaluations": [
+                {"id":"b0","delta":-2.0,"cost_units":1.0},
+                {"id":"b1","delta":-1.8,"cost_units":1.0}
+            ]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "rep", "task_id": "task", "world_id": "world",
+            "round": 2, "parent_id": "win", "origin": "repair", "name": "rep",
+            "route_family_id": "f-win", "fail_class": "fixable",
+            "mechanism": {"signature": "win-fix", "provenance": "explicit"},
+            "evaluations": [{"id":"r0","delta":-0.5,"cost_units":1.0}]
+        }),
+    ];
+    let content = rows
+        .into_iter()
+        .map(|row| serde_json::to_string(&row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&ledger, content).unwrap();
+
+    let output = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "triage",
+            ledger.to_str().unwrap(),
+            "--noise-model",
+            noise.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["promote"], 1);
+    assert_eq!(report["summary"]["confirm"], 1);
+    assert_eq!(report["summary"]["park"], 1);
+    assert_eq!(report["summary"]["reject"], 1);
+    assert_eq!(report["summary"]["repair"], 1);
+}
+
+#[test]
+fn dream_runs_chronological_holdout_and_emits_next_round_plan() {
+    let directory = tempdir().unwrap();
+    let ledger = directory.path().join("ledger.jsonl");
+    let rows = vec![
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "d1-a", "task_id": "opt", "world_id": "w1",
+            "day_index": 1, "round": 1, "ordinal": 0, "name": "a", "submitted": true,
+            "mechanism": {"signature": "sig-a", "provenance": "explicit"},
+            "evaluations": [{"id":"d1-a:0","delta":5.0,"cost_units":1.0}]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "d1-b", "task_id": "opt", "world_id": "w1",
+            "day_index": 1, "round": 2, "ordinal": 0, "name": "b",
+            "mechanism": {"signature": "sig-b", "provenance": "explicit"},
+            "evaluations": [{"id":"d1-b:0","delta":0.1,"cost_units":1.0}]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "d2-a", "task_id": "opt", "world_id": "w2",
+            "day_index": 2, "round": 1, "ordinal": 0, "name": "c", "submitted": true,
+            "mechanism": {"signature": "sig-c", "provenance": "explicit"},
+            "evaluations": [{"id":"d2-a:0","delta":6.0,"cost_units":1.0}]
+        }),
+        serde_json::json!({
+            "schema_version": 2, "candidate_id": "d2-b", "task_id": "opt", "world_id": "w2",
+            "day_index": 2, "round": 2, "ordinal": 0, "name": "d",
+            "mechanism": {"signature": "sig-d", "provenance": "explicit"},
+            "evaluations": [{"id":"d2-b:0","delta":0.2,"cost_units":1.0}]
+        }),
+    ];
+    fs::write(
+        &ledger,
+        rows.into_iter()
+            .map(|r| serde_json::to_string(&r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "dream",
+            ledger.to_str().unwrap(),
+            "--train-fraction",
+            "0.5",
+            "--permutations",
+            "10",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["validation_mode"], "chronological_holdout");
+    assert_eq!(report["train_worlds"], 1);
+    assert_eq!(report["test_worlds"], 1);
+    assert_eq!(report["next_round_plans"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn admit_flags_chinese_near_duplicate_for_review() {
+    let directory = tempdir().unwrap();
+    let ledger = directory.path().join("ledger.jsonl");
+    let row = serde_json::json!({
+        "schema_version": 2, "candidate_id": "zh-old", "task_id": "task", "world_id": "world",
+        "round": 1, "name": "哈希表增量去重", "route_family_id": "fam-zh",
+        "mechanism": {
+            "signature": "hash-dedup-v1",
+            "description": "用哈希表做增量去重",
+            "core_operator": "哈希表增量去重",
+            "provenance": "explicit"
+        },
+        "evaluations": [{"id":"zh-old:0","delta":1.0,"cost_units":1.0}]
+    });
+    fs::write(
+        &ledger,
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+
+    let candidate = directory.path().join("cand.json");
+    fs::write(
+        &candidate,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "task_id": "task",
+            "world_id": "world",
+            "round": 2,
+            "name": "哈希表增量去重优化",
+            "origin": "new",
+            "mechanism": {
+                "signature": "hash-dedup-v2",
+                "description": "哈希表增量去重优化",
+                "core_operator": "哈希表增量去重",
+                "provenance": "explicit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "admit",
+            ledger.to_str().unwrap(),
+            candidate.to_str().unwrap(),
+            "--near-threshold",
+            "0.4",
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicates::str::contains("Review"));
+}
+
+#[test]
+fn multi_world_example_passes_full_pipeline() {
+    let directory = tempdir().unwrap();
+    let noise = directory.path().join("noise.json");
+    let ledger = "examples/multi_world_noisy_ledger.jsonl";
+    let costs = "examples/sample_cost_config.json";
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["validate", ledger])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("chain=Valid"));
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["audit", ledger])
+        .assert()
+        .success();
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "calibrate",
+            ledger,
+            "--candidate-id",
+            "kv-d1-champ",
+            "--output",
+            noise.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    for cmd in [
+        vec!["triage", ledger, "--noise-model", noise.to_str().unwrap()],
+        vec![
+            "replay",
+            ledger,
+            "--noise-model",
+            noise.to_str().unwrap(),
+            "--cost-config",
+            costs,
+        ],
+        vec![
+            "dream",
+            ledger,
+            "--noise-model",
+            noise.to_str().unwrap(),
+            "--cost-config",
+            costs,
+            "--permutations",
+            "15",
+        ],
+        vec![
+            "backtest",
+            ledger,
+            "--noise-model",
+            noise.to_str().unwrap(),
+            "--cost-config",
+            costs,
+            "--permutations",
+            "15",
+        ],
+        vec!["drift", ledger, "--noise-model", noise.to_str().unwrap()],
+        vec!["brief", ledger, "--noise-model", noise.to_str().unwrap()],
+    ] {
+        Command::cargo_bin("dream-rsi")
+            .unwrap()
+            .args(&cmd)
+            .assert()
+            .success();
+    }
 }

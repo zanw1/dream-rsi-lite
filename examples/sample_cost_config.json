@@ -1,0 +1,13 @@
+{
+  "input_token_weight": 0.000003,
+  "cache_read_input_weight": 0.0000003,
+  "output_token_weight": 0.000015,
+  "eval_call_weight": 0.01,
+  "wall_second_weight": 0.0,
+  "gpu_second_weight": 0.0002,
+  "fallback_cost_unit_weight": 1.0,
+  "unit_scale": 1.0,
+  "price_table_id": "sample-bench-2026-12",
+  "as_of": "2026-12-23",
+  "require_complete_usage": true
+}

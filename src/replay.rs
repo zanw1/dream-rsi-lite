@@ -68,6 +68,118 @@ impl PolicyKind {
     }
 }
 
+/// Configurable prefix-only exploration policy evaluated during offline
+/// dreaming and chronological holdout selection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParametricPolicy {
+    pub name: String,
+    pub plateau_narrow_after: usize,
+    pub plateau_rest_after: Option<usize>,
+    pub narrow_cap: usize,
+    pub max_confirmations: usize,
+    pub max_confirm_per_batch: usize,
+    pub use_confirmed_evidence: bool,
+    pub stop_after_plateau: Option<usize>,
+    pub protect_repair_slot: bool,
+    pub dedup_family_cooldown: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ParametricPolicyReport {
+    pub policy: ParametricPolicy,
+    pub score: Option<f64>,
+    pub scored_worlds: usize,
+    pub probes: usize,
+    pub cost_units: f64,
+    pub submitted_total: usize,
+    pub eligible_by_submission: Option<bool>,
+    pub missed_submitted: Vec<MissedCandidate>,
+    pub missed_high_gain: Vec<MissedCandidate>,
+    pub unobserved_unknown: usize,
+    pub per_world: Vec<WorldPolicyResult>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Controller<'a> {
+    Builtin(PolicyKind),
+    Parametric(&'a ParametricPolicy),
+}
+
+impl Controller<'_> {
+    fn allow_confirm(self) -> bool {
+        match self {
+            Controller::Builtin(PolicyKind::AdaptiveCautious) => true,
+            Controller::Builtin(_) => false,
+            Controller::Parametric(policy) => {
+                policy.max_confirmations > 0 && policy.max_confirm_per_batch > 0
+            }
+        }
+    }
+
+    fn max_confirmations(self, config: &ReplayConfig) -> usize {
+        match self {
+            Controller::Builtin(_) => config.max_confirmations_per_candidate,
+            Controller::Parametric(policy) => policy.max_confirmations,
+        }
+    }
+
+    fn max_confirm_per_batch(self) -> usize {
+        match self {
+            Controller::Builtin(PolicyKind::AdaptiveCautious) => 2,
+            Controller::Builtin(_) => 0,
+            Controller::Parametric(policy) => policy.max_confirm_per_batch,
+        }
+    }
+
+    fn use_confirmed_evidence(self) -> bool {
+        match self {
+            Controller::Builtin(PolicyKind::AdaptiveCautious) => true,
+            Controller::Builtin(_) => false,
+            Controller::Parametric(policy) => policy.use_confirmed_evidence,
+        }
+    }
+
+    fn protect_repair_slot(self) -> bool {
+        match self {
+            Controller::Builtin(PolicyKind::Fixed | PolicyKind::CapTwo) => false,
+            Controller::Builtin(_) => true,
+            Controller::Parametric(policy) => policy.protect_repair_slot,
+        }
+    }
+
+    fn dedup_family_cooldown(self) -> bool {
+        match self {
+            Controller::Builtin(_) => false,
+            Controller::Parametric(policy) => policy.dedup_family_cooldown,
+        }
+    }
+
+    fn stop_after_plateau(self) -> Option<usize> {
+        match self {
+            Controller::Builtin(PolicyKind::EarlyStop) => Some(2),
+            Controller::Builtin(_) => None,
+            Controller::Parametric(policy) => policy.stop_after_plateau,
+        }
+    }
+
+    fn is_simple_fifo(self) -> bool {
+        matches!(
+            self,
+            Controller::Builtin(PolicyKind::Fixed | PolicyKind::CapTwo)
+        )
+    }
+}
+
+struct OrderContext<'a> {
+    controller: Controller<'a>,
+    world: &'a [&'a LedgerRecord],
+    runtime: &'a [NodeRuntime],
+    batch_size: usize,
+    min_gain: f64,
+    noise: Option<&'a NoiseModel>,
+    max_confirmations: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReplayReport {
     pub config: ReplayConfig,
@@ -184,27 +296,7 @@ impl SimState {
 /// Replay all built-in policies over task/world partitions using only
 /// prefix-visible observations for decisions and strict candidate-level misses.
 pub fn replay_all(records: &[LedgerRecord], config: &ReplayConfig) -> ReplayReport {
-    let mut grouped: BTreeMap<(String, String), Vec<&LedgerRecord>> = BTreeMap::new();
-    for record in records {
-        grouped
-            .entry((record.task_id.clone(), record.world_id.clone()))
-            .or_default()
-            .push(record);
-    }
-
-    let worlds: Vec<Vec<&LedgerRecord>> = grouped
-        .into_values()
-        .map(|mut world| {
-            world.sort_by(|left, right| {
-                (left.round, left.ordinal, &left.candidate_id).cmp(&(
-                    right.round,
-                    right.ordinal,
-                    &right.candidate_id,
-                ))
-            });
-            world
-        })
-        .collect();
+    let worlds = group_worlds(records);
 
     let policies = PolicyKind::ALL
         .into_iter()
@@ -259,12 +351,106 @@ pub fn replay_all(records: &[LedgerRecord], config: &ReplayConfig) -> ReplayRepo
     }
 }
 
-/// Evaluate one policy over all worlds and β points.
+/// Replay one or more parametric exploration policies over task/world partitions.
+pub fn replay_parametric(
+    records: &[LedgerRecord],
+    policies: &[ParametricPolicy],
+    config: &ReplayConfig,
+) -> Vec<ParametricPolicyReport> {
+    let worlds = group_worlds(records);
+    policies
+        .iter()
+        .map(|policy| evaluate_parametric_worlds(policy, &worlds, config))
+        .collect()
+}
+
+/// Evaluate one parametric policy over pre-grouped, deterministically sorted worlds.
+pub(crate) fn evaluate_parametric_worlds(
+    policy: &ParametricPolicy,
+    worlds: &[Vec<&LedgerRecord>],
+    config: &ReplayConfig,
+) -> ParametricPolicyReport {
+    let stats = evaluate_controller(Controller::Parametric(policy), worlds, config);
+    ParametricPolicyReport {
+        policy: policy.clone(),
+        score: stats.score,
+        scored_worlds: stats.scored_worlds,
+        probes: stats.probes,
+        cost_units: stats.cost_units,
+        submitted_total: stats.submitted_total,
+        eligible_by_submission: stats.eligible_by_submission,
+        missed_submitted: stats.missed_submitted,
+        missed_high_gain: stats.missed_high_gain,
+        unobserved_unknown: stats.unobserved_unknown,
+        per_world: stats.per_world,
+    }
+}
+
+/// Partition ledger records into deterministically sorted `(task_id, world_id)` slices.
+pub(crate) fn group_worlds(records: &[LedgerRecord]) -> Vec<Vec<&LedgerRecord>> {
+    let mut grouped: BTreeMap<(String, String), Vec<&LedgerRecord>> = BTreeMap::new();
+    for record in records {
+        grouped
+            .entry((record.task_id.clone(), record.world_id.clone()))
+            .or_default()
+            .push(record);
+    }
+    grouped
+        .into_values()
+        .map(|mut world| {
+            world.sort_by(|left, right| {
+                (left.round, left.ordinal, &left.candidate_id).cmp(&(
+                    right.round,
+                    right.ordinal,
+                    &right.candidate_id,
+                ))
+            });
+            world
+        })
+        .collect()
+}
+
+struct EvalStats {
+    score: Option<f64>,
+    scored_worlds: usize,
+    probes: usize,
+    cost_units: f64,
+    submitted_total: usize,
+    eligible_by_submission: Option<bool>,
+    missed_submitted: Vec<MissedCandidate>,
+    missed_high_gain: Vec<MissedCandidate>,
+    unobserved_unknown: usize,
+    per_world: Vec<WorldPolicyResult>,
+}
+
+/// Evaluate one built-in policy over all worlds and β points.
 fn evaluate_policy(
     policy: PolicyKind,
     worlds: &[Vec<&LedgerRecord>],
     config: &ReplayConfig,
 ) -> PolicyReport {
+    let stats = evaluate_controller(Controller::Builtin(policy), worlds, config);
+    PolicyReport {
+        policy,
+        score: stats.score,
+        scored_worlds: stats.scored_worlds,
+        probes: stats.probes,
+        cost_units: stats.cost_units,
+        submitted_total: stats.submitted_total,
+        eligible_by_submission: stats.eligible_by_submission,
+        missed_submitted: stats.missed_submitted,
+        missed_high_gain: stats.missed_high_gain,
+        unobserved_unknown: stats.unobserved_unknown,
+        per_world: stats.per_world,
+    }
+}
+
+/// Shared evaluation harness for built-in and parametric controllers.
+fn evaluate_controller(
+    controller: Controller<'_>,
+    worlds: &[Vec<&LedgerRecord>],
+    config: &ReplayConfig,
+) -> EvalStats {
     let mut world_scores = Vec::new();
     let mut per_world_results = Vec::new();
     let mut total_probes = 0;
@@ -282,14 +468,14 @@ fn evaluate_policy(
         let mut beta_runs = Vec::new();
         let mut default_run = None;
         for beta in &config.betas {
-            let run = run_world(policy, world, *beta, config);
+            let run = run_world(controller, world, *beta, config);
             if (*beta - config.default_beta).abs() < f64::EPSILON {
                 default_run = Some(run.clone());
             }
             beta_runs.push((*beta, run));
         }
         let default_run = default_run
-            .unwrap_or_else(|| run_world(policy, world, config.default_beta, config).clone());
+            .unwrap_or_else(|| run_world(controller, world, config.default_beta, config));
         let misses = summarize_misses(world, &default_run, config.min_gain);
         for missed in &misses.missed_submitted {
             missed_submitted.insert(missed.candidate_id.clone(), missed.clone());
@@ -318,8 +504,7 @@ fn evaluate_policy(
         }
     }
 
-    PolicyReport {
-        policy,
+    EvalStats {
         score: (!world_scores.is_empty())
             .then(|| world_scores.iter().sum::<f64>() / world_scores.len() as f64),
         scored_worlds: world_scores.len(),
@@ -334,9 +519,9 @@ fn evaluate_policy(
     }
 }
 
-/// Run one policy/world/β episode while exposing only the revealed prefix.
+/// Run one controller/world/β episode while exposing only the revealed prefix.
 fn run_world(
-    policy: PolicyKind,
+    controller: Controller<'_>,
     world: &[&LedgerRecord],
     beta: f64,
     config: &ReplayConfig,
@@ -360,6 +545,7 @@ fn run_world(
     let mut probes = 0;
     let mut cost_units = 0.0;
     let mut waves = 0;
+    let max_confirmations = controller.max_confirmations(config);
 
     let rounds: BTreeSet<u32> = world
         .iter()
@@ -386,8 +572,8 @@ fn run_world(
                 confirmed_this_round: &confirmed_this_round,
                 min_gain: config.min_gain,
                 noise: config.noise.as_ref(),
-                allow_confirm: policy == PolicyKind::AdaptiveCautious,
-                max_confirmations_per_candidate: config.max_confirmations_per_candidate,
+                allow_confirm: controller.allow_confirm(),
+                max_confirmations_per_candidate: max_confirmations,
             },
         );
         let initial_available = available.len();
@@ -395,7 +581,7 @@ fn run_world(
             continue;
         }
         let mut remaining = round_quota(
-            policy,
+            controller,
             beta,
             config.workers,
             state.plateau,
@@ -415,8 +601,8 @@ fn run_world(
                     confirmed_this_round: &confirmed_this_round,
                     min_gain: config.min_gain,
                     noise: config.noise.as_ref(),
-                    allow_confirm: policy == PolicyKind::AdaptiveCautious,
-                    max_confirmations_per_candidate: config.max_confirmations_per_candidate,
+                    allow_confirm: controller.allow_confirm(),
+                    max_confirmations_per_candidate: max_confirmations,
                 },
             );
             if available.is_empty() {
@@ -424,13 +610,16 @@ fn run_world(
             }
             let batch_size = config.workers.max(1).min(remaining).min(available.len());
             let batch = order_actions(
-                policy,
-                world,
-                &runtime,
                 available,
-                batch_size,
-                config.min_gain,
-                config.noise.as_ref(),
+                &OrderContext {
+                    controller,
+                    world,
+                    runtime: &runtime,
+                    batch_size,
+                    min_gain: config.min_gain,
+                    noise: config.noise.as_ref(),
+                    max_confirmations,
+                },
             );
             if batch.is_empty() {
                 break;
@@ -460,12 +649,16 @@ fn run_world(
                     &samples,
                     config.min_gain,
                     config.noise.as_ref(),
-                    config.max_confirmations_per_candidate + 1,
+                    max_confirmations + 1,
                 ));
             }
         }
 
-        if policy == PolicyKind::EarlyStop && state.plateau >= 2 && !selected_any {
+        if controller
+            .stop_after_plateau()
+            .is_some_and(|limit| state.plateau >= limit)
+            && !selected_any
+        {
             state.stopped = true;
         }
 
@@ -475,7 +668,12 @@ fn run_world(
             continue;
         }
         state.last_round_was_rest = false;
-        update_plateau(policy, &mut state.plateau, &round_signals, config.min_gain);
+        update_plateau(
+            controller,
+            &mut state.plateau,
+            &round_signals,
+            config.min_gain,
+        );
     }
 
     let best_delta = world
@@ -550,9 +748,9 @@ fn available_actions(
     actions
 }
 
-/// Choose this round's probe quota from policy, beta, and confirmed plateau.
+/// Choose this round's probe quota from controller state, beta, and plateau.
 fn round_quota(
-    policy: PolicyKind,
+    controller: Controller<'_>,
     beta: f64,
     workers: usize,
     plateau: usize,
@@ -563,21 +761,18 @@ fn round_quota(
     if available == 0 {
         return 0;
     }
-    match policy {
-        PolicyKind::Fixed => available,
-        PolicyKind::CapTwo => available.min(2),
-        PolicyKind::EarlyStop => {
+    match controller {
+        Controller::Builtin(PolicyKind::Fixed) => available,
+        Controller::Builtin(PolicyKind::CapTwo) => available.min(2),
+        Controller::Builtin(PolicyKind::EarlyStop) => {
             if plateau >= 2 {
                 0
             } else {
                 available
             }
         }
-        PolicyKind::AdaptivePoint | PolicyKind::AdaptiveCautious => {
-            if last_round_was_rest {
-                return available;
-            }
-            if plateau < 2 {
+        Controller::Builtin(PolicyKind::AdaptivePoint | PolicyKind::AdaptiveCautious) => {
+            if last_round_was_rest || plateau < 2 {
                 return available;
             }
             if plateau >= 4 && beta < 0.75 {
@@ -586,39 +781,53 @@ fn round_quota(
             let scaled = (1.0 + beta.clamp(0.0, 1.0) * (workers - 1) as f64).round();
             available.min((scaled as usize).max(1))
         }
+        Controller::Parametric(policy) => {
+            if policy
+                .stop_after_plateau
+                .is_some_and(|limit| plateau >= limit)
+            {
+                return 0;
+            }
+            if last_round_was_rest || plateau < policy.plateau_narrow_after {
+                return available;
+            }
+            if policy
+                .plateau_rest_after
+                .is_some_and(|rest_at| plateau >= rest_at)
+                && beta < 0.75
+            {
+                return 0;
+            }
+            let scaled = (1.0 + beta.clamp(0.0, 1.0) * (workers - 1) as f64).round() as usize;
+            let cap = scaled.min(policy.narrow_cap.max(1)).max(1);
+            available.min(cap)
+        }
     }
 }
 
-/// Build one deterministic batch without consulting unrevealed outcomes.
-fn order_actions(
-    policy: PolicyKind,
-    world: &[&LedgerRecord],
-    runtime: &[NodeRuntime],
-    mut actions: Vec<SimAction>,
-    batch_size: usize,
-    min_gain: f64,
-    noise: Option<&NoiseModel>,
-) -> Vec<SimAction> {
-    if matches!(policy, PolicyKind::Fixed | PolicyKind::CapTwo) {
+/// Build one deterministic batch without consulting unrevealed outcomes or
+/// post-hoc audit labels such as `submitted`.
+fn order_actions(mut actions: Vec<SimAction>, ctx: &OrderContext<'_>) -> Vec<SimAction> {
+    if ctx.controller.is_simple_fifo() {
         actions.retain(|action| action.kind == ActionKind::New);
         actions.sort_by(|left, right| {
             (
-                world[left.node_index].ordinal,
-                &world[left.node_index].candidate_id,
+                ctx.world[left.node_index].ordinal,
+                &ctx.world[left.node_index].candidate_id,
             )
                 .cmp(&(
-                    world[right.node_index].ordinal,
-                    &world[right.node_index].candidate_id,
+                    ctx.world[right.node_index].ordinal,
+                    &ctx.world[right.node_index].candidate_id,
                 ))
         });
-        return actions.into_iter().take(batch_size).collect();
+        return actions.into_iter().take(ctx.batch_size).collect();
     }
 
     let mut confirmations = Vec::new();
     let mut news = Vec::new();
     for action in actions.drain(..) {
         if action.kind == ActionKind::Confirm {
-            if policy == PolicyKind::AdaptiveCautious {
+            if ctx.controller.allow_confirm() {
                 confirmations.push(action);
             }
         } else {
@@ -627,57 +836,105 @@ fn order_actions(
     }
     confirmations.sort_by(|left, right| {
         let left_mean = evidence_mean(
-            world[left.node_index],
-            &runtime[left.node_index],
-            min_gain,
-            noise,
+            ctx.world[left.node_index],
+            &ctx.runtime[left.node_index],
+            ctx.min_gain,
+            ctx.noise,
         )
         .unwrap_or(f64::NEG_INFINITY);
         let right_mean = evidence_mean(
-            world[right.node_index],
-            &runtime[right.node_index],
-            min_gain,
-            noise,
+            ctx.world[right.node_index],
+            &ctx.runtime[right.node_index],
+            ctx.min_gain,
+            ctx.noise,
         )
         .unwrap_or(f64::NEG_INFINITY);
         right_mean.total_cmp(&left_mean).then_with(|| {
-            world[left.node_index]
+            ctx.world[left.node_index]
                 .candidate_id
-                .cmp(&world[right.node_index].candidate_id)
+                .cmp(&ctx.world[right.node_index].candidate_id)
         })
     });
 
+    let confirm_limit = ctx.batch_size.min(ctx.controller.max_confirm_per_batch());
     let mut selected = confirmations
         .into_iter()
-        .take(batch_size.min(2))
+        .take(confirm_limit)
         .collect::<Vec<_>>();
-    let observed_families: BTreeSet<String> = world
+    let observed_families: BTreeSet<String> = ctx
+        .world
         .iter()
         .enumerate()
-        .filter(|(index, _)| runtime[*index].is_observed())
+        .filter(|(index, _)| ctx.runtime[*index].is_observed())
         .map(|(_, record)| record.resolved_family())
         .collect();
-    let anchored_families: BTreeSet<String> = world
+    let anchored_families: BTreeSet<String> = ctx
+        .world
         .iter()
         .enumerate()
         .filter(|(index, record)| {
-            runtime[*index].is_observed()
-                && (record.submitted
-                    || revealed_samples(record, &runtime[*index])
-                        .into_iter()
-                        .any(|value| value >= min_gain))
+            if !ctx.runtime[*index].is_observed() {
+                return false;
+            }
+            let samples = revealed_samples(record, &ctx.runtime[*index]);
+            if ctx.controller.use_confirmed_evidence() {
+                classify_evidence_sequential(
+                    &samples,
+                    ctx.min_gain,
+                    ctx.noise,
+                    ctx.max_confirmations + 1,
+                )
+                .is_confirmed_gain()
+            } else {
+                samples.into_iter().any(|value| value >= ctx.min_gain)
+            }
         })
         .map(|(_, record)| record.resolved_family())
         .collect();
+
+    // Families where every revealed attempt is confirmed no-gain (and none is
+    // anchored) are cooled down when `dedup_family_cooldown` is enabled.
+    let mut family_revealed_states: BTreeMap<String, Vec<EvidenceState>> = BTreeMap::new();
+    for (index, record) in ctx.world.iter().enumerate() {
+        if !ctx.runtime[index].is_observed() {
+            continue;
+        }
+        let samples = revealed_samples(record, &ctx.runtime[index]);
+        family_revealed_states
+            .entry(record.resolved_family())
+            .or_default()
+            .push(classify_evidence_sequential(
+                &samples,
+                ctx.min_gain,
+                ctx.noise,
+                ctx.max_confirmations + 1,
+            ));
+    }
+    let failed_families: BTreeSet<String> = if ctx.controller.dedup_family_cooldown() {
+        family_revealed_states
+            .into_iter()
+            .filter(|(family, states)| {
+                !anchored_families.contains(family)
+                    && !states.is_empty()
+                    && states.iter().all(EvidenceState::is_confirmed_no_gain)
+            })
+            .map(|(family, _)| family)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
 
     let mut remaining_news = news;
     let mut picked_families = BTreeSet::new();
 
-    // One structural recovery, one genuinely new family, and one anchored
-    // exploitation slot get representation before deterministic filling.
+    // One structural recovery (when enabled), one genuinely new family, and
+    // one anchored exploitation slot get representation before filling.
     for role in 0..3 {
+        if role == 0 && !ctx.controller.protect_repair_slot() {
+            continue;
+        }
         let index = remaining_news.iter().position(|action| {
-            let record = world[action.node_index];
+            let record = ctx.world[action.node_index];
             let family = record.resolved_family();
             match role {
                 0 => record.origin == Origin::Repair,
@@ -687,14 +944,14 @@ fn order_actions(
         });
         if let Some(position) = index {
             let action = remaining_news.remove(position);
-            if selected.len() < batch_size {
-                picked_families.insert(world[action.node_index].resolved_family());
+            if selected.len() < ctx.batch_size {
+                picked_families.insert(ctx.world[action.node_index].resolved_family());
                 selected.push(action);
             } else {
                 remaining_news.insert(position, action);
             }
         }
-        if selected.len() >= batch_size {
+        if selected.len() >= ctx.batch_size {
             break;
         }
     }
@@ -702,44 +959,52 @@ fn order_actions(
     remaining_news.sort_by(|left, right| {
         (
             news_priority(
-                world[left.node_index],
+                ctx.world[left.node_index],
                 &observed_families,
                 &anchored_families,
+                &failed_families,
+                ctx.controller.protect_repair_slot(),
             ),
-            world[left.node_index].ordinal,
-            &world[left.node_index].candidate_id,
+            ctx.world[left.node_index].ordinal,
+            &ctx.world[left.node_index].candidate_id,
         )
             .cmp(&(
                 news_priority(
-                    world[right.node_index],
+                    ctx.world[right.node_index],
                     &observed_families,
                     &anchored_families,
+                    &failed_families,
+                    ctx.controller.protect_repair_slot(),
                 ),
-                world[right.node_index].ordinal,
-                &world[right.node_index].candidate_id,
+                ctx.world[right.node_index].ordinal,
+                &ctx.world[right.node_index].candidate_id,
             ))
     });
     selected.extend(
         remaining_news
             .into_iter()
-            .take(batch_size.saturating_sub(selected.len())),
+            .take(ctx.batch_size.saturating_sub(selected.len())),
     );
     selected
 }
 
-/// Rank a new action by structural metadata only.
+/// Rank a new action by prefix-safe structural metadata and revealed outcomes.
 fn news_priority(
     record: &LedgerRecord,
     observed_families: &BTreeSet<String>,
     anchored_families: &BTreeSet<String>,
+    failed_families: &BTreeSet<String>,
+    protect_repair_slot: bool,
 ) -> u8 {
     let family = record.resolved_family();
-    if record.origin == Origin::Repair {
+    if protect_repair_slot && record.origin == Origin::Repair {
         0
     } else if !observed_families.contains(&family) {
         1
     } else if anchored_families.contains(&family) {
         2
+    } else if failed_families.contains(&family) {
+        5
     } else if record.origin == Origin::Refine {
         3
     } else {
@@ -769,9 +1034,9 @@ fn revealed_samples(record: &LedgerRecord, node: &NodeRuntime) -> Vec<f64> {
         .collect()
 }
 
-/// Update plateau state using only evidence confirmed under this policy.
+/// Update plateau state using only evidence confirmed under this controller.
 fn update_plateau(
-    policy: PolicyKind,
+    controller: Controller<'_>,
     plateau: &mut usize,
     signals: &[EvidenceState],
     min_gain: f64,
@@ -779,26 +1044,28 @@ fn update_plateau(
     if signals.is_empty() {
         return;
     }
-    match policy {
-        PolicyKind::AdaptiveCautious => {
-            if signals.iter().any(EvidenceState::is_confirmed_gain) {
-                *plateau = 0;
-            } else if signals.iter().all(EvidenceState::is_confirmed_no_gain) {
-                *plateau += 1;
-            }
+    if matches!(
+        controller,
+        Controller::Builtin(PolicyKind::Fixed | PolicyKind::CapTwo)
+    ) {
+        return;
+    }
+    if controller.use_confirmed_evidence() {
+        if signals.iter().any(EvidenceState::is_confirmed_gain) {
+            *plateau = 0;
+        } else if signals.iter().all(EvidenceState::is_confirmed_no_gain) {
+            *plateau += 1;
         }
-        PolicyKind::AdaptivePoint | PolicyKind::EarlyStop => {
-            let numeric: Vec<f64> = signals.iter().filter_map(EvidenceState::mean).collect();
-            if numeric.is_empty() {
-                return;
-            }
-            if numeric.iter().any(|value| *value >= min_gain) {
-                *plateau = 0;
-            } else {
-                *plateau += 1;
-            }
+    } else {
+        let numeric: Vec<f64> = signals.iter().filter_map(EvidenceState::mean).collect();
+        if numeric.is_empty() {
+            return;
         }
-        PolicyKind::Fixed | PolicyKind::CapTwo => {}
+        if numeric.iter().any(|value| *value >= min_gain) {
+            *plateau = 0;
+        } else {
+            *plateau += 1;
+        }
     }
 }
 
@@ -1091,5 +1358,111 @@ mod tests {
             .find(|policy| policy.policy == PolicyKind::AdaptiveCautious)
             .unwrap();
         assert_eq!(limited.probes, fixed.probes);
+    }
+
+    #[test]
+    fn controllers_never_depend_on_submitted_flag() {
+        let base = vec![
+            node("a", 1, 0, None, false, "f1"),
+            node("b", 2, 0, Some(0.1), false, "f2"),
+            node("c", 2, 1, Some(0.2), false, "f1"),
+            node("d", 3, 0, Some(0.0), false, "f2"),
+            node("e", 3, 1, Some(0.0), false, "f1"),
+            node("f", 4, 0, Some(5.0), false, "f1"),
+            node("g", 4, 1, Some(0.1), false, "f2"),
+        ];
+        let mut flipped = base.clone();
+        flipped[0].submitted = true;
+
+        let config = ReplayConfig {
+            noise: Some(crate::stats::calibrate_noise(&[0.0, 0.1, -0.1, 0.0]).unwrap()),
+            ..ReplayConfig::default()
+        };
+        let rep_a = replay_all(&base, &config);
+        let rep_b = replay_all(&flipped, &config);
+        for (left, right) in rep_a.policies.iter().zip(rep_b.policies.iter()) {
+            assert_eq!(left.probes, right.probes, "policy {}", left.policy.name());
+            assert_eq!(
+                left.cost_units,
+                right.cost_units,
+                "policy {}",
+                left.policy.name()
+            );
+            assert_eq!(left.score, right.score, "policy {}", left.policy.name());
+        }
+
+        let policy = ParametricPolicy {
+            name: "param-check".to_string(),
+            plateau_narrow_after: 2,
+            plateau_rest_after: Some(4),
+            narrow_cap: 2,
+            max_confirmations: 1,
+            max_confirm_per_batch: 1,
+            use_confirmed_evidence: true,
+            stop_after_plateau: None,
+            protect_repair_slot: true,
+            dedup_family_cooldown: true,
+        };
+        let p_a = replay_parametric(&base, std::slice::from_ref(&policy), &config);
+        let p_b = replay_parametric(&flipped, &[policy], &config);
+        assert_eq!(p_a[0].probes, p_b[0].probes);
+        assert_eq!(p_a[0].cost_units, p_b[0].cost_units);
+        assert_eq!(p_a[0].score, p_b[0].score);
+    }
+
+    #[test]
+    fn parametric_policy_respects_family_cooldown_and_confirmation_cap() {
+        let mut noisy = node("noisy", 1, 0, None, false, "f-noisy");
+        noisy.evaluations = [3.2, 2.9, 3.1, 3.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, delta)| EvaluationRecord {
+                id: format!("noisy:eval-{index}"),
+                metric_name: "gain_pct".to_string(),
+                seed: None,
+                round: Some(index as u32 + 1),
+                day_index: None,
+                value: None,
+                baseline_value: None,
+                delta: Some(delta),
+                cost_units: 1.0,
+                input_tokens: None,
+                cache_read_input_tokens: None,
+                output_tokens: None,
+                reasoning_output_tokens: None,
+                eval_calls_attempted: None,
+                eval_calls_billed: None,
+                failed_calls: None,
+                wall_seconds: None,
+                gpu_seconds: None,
+            })
+            .collect();
+        let bad_1 = node("bad-1", 1, 1, Some(-1.0), false, "f-bad");
+        let bad_2 = node("bad-2", 2, 0, Some(-1.0), false, "f-bad");
+        let other = node("other", 2, 1, Some(4.0), false, "f-other");
+        let config = ReplayConfig {
+            noise: Some(crate::stats::calibrate_noise(&[-1.0, 0.0, 1.0, 0.0]).unwrap()),
+            workers: 1,
+            default_beta: 0.0,
+            betas: vec![0.0],
+            ..ReplayConfig::default()
+        };
+        let cooled = ParametricPolicy {
+            name: "cooled-cap1".to_string(),
+            plateau_narrow_after: 1,
+            plateau_rest_after: None,
+            narrow_cap: 1,
+            max_confirmations: 1,
+            max_confirm_per_batch: 1,
+            use_confirmed_evidence: true,
+            stop_after_plateau: None,
+            protect_repair_slot: true,
+            dedup_family_cooldown: true,
+        };
+        let reports = replay_parametric(&[noisy, bad_1, bad_2, other], &[cooled], &config);
+        // Round 1 opens noisy (1 eval), then round 2 confirms noisy (capped at 1)
+        // or picks other before cooling f-bad. Total noisy reveals <= 2.
+        assert!(reports[0].probes <= 5);
+        assert_eq!(reports[0].per_world[0].missed_high_gain.len(), 0);
     }
 }

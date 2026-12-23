@@ -12,6 +12,7 @@ use dream_rsi_lite::brief::{build_brief, render_markdown};
 use dream_rsi_lite::chain::{append_to_chain, stamp_chain, verify_chain, ChainStatus};
 use dream_rsi_lite::cost::CostConfig;
 use dream_rsi_lite::dedup::analyze_dedup;
+use dream_rsi_lite::dream::{run_dream, DreamConfig, DreamReport};
 use dream_rsi_lite::drift::{analyze_drift, DriftReport};
 use dream_rsi_lite::intake::{
     decide_admission, AdmissionDecision, AdmissionPolicy, AdmissionStatus, CandidateIntake,
@@ -20,6 +21,7 @@ use dream_rsi_lite::load_ledger;
 use dream_rsi_lite::model::validate_parent_links;
 use dream_rsi_lite::replay::{replay_all, PolicyReport, ReplayConfig};
 use dream_rsi_lite::stats::{calibrate_noise, NoiseModel};
+use dream_rsi_lite::triage::{analyze_triage, TriageReport};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,19 +69,71 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Render a bounded state packet for an exploration agent.
+    /// Render a bounded factual state packet for an exploration agent.
     Brief {
         input: PathBuf,
         #[arg(long)]
         task: Option<String>,
         #[arg(long, default_value_t = 12)]
         max_families: usize,
+        #[arg(long, default_value_t = 8)]
+        max_retired: usize,
         #[arg(long, default_value_t = 3.0)]
         min_gain: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
         #[arg(long, default_value_t = 12_000)]
         max_bytes: usize,
         #[arg(long)]
         noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Classify candidates into deterministic post-evaluation noise-band actions.
+    Triage {
+        input: PathBuf,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        candidate_id: Option<String>,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search parametric exploration policies offline and plan the next round.
+    Dream {
+        input: PathBuf,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 0.7)]
+        train_fraction: f64,
+        #[arg(long, default_value_t = 100)]
+        permutations: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        #[arg(long, default_value_t = 0.05)]
+        parallelism_penalty: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
+        #[arg(long, default_value_t = 5)]
+        fallback_width: usize,
+        #[arg(long, default_value_t = 8)]
+        hard_max_width: usize,
+        #[arg(long)]
+        cost_config: Option<PathBuf>,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -228,7 +282,9 @@ fn run(cli: Cli) -> Result<()> {
             input,
             task,
             max_families,
+            max_retired,
             min_gain,
+            max_confirmations,
             max_bytes,
             noise_model,
             json,
@@ -239,18 +295,95 @@ fn run(cli: Cli) -> Result<()> {
                 &records,
                 task.as_deref(),
                 max_families,
+                max_retired,
                 min_gain,
+                max_confirmations,
                 noise.as_ref(),
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&brief)?);
+            } else if max_bytes > 0 {
+                println!(
+                    "{}",
+                    bound_markdown(&render_markdown(&brief), max_bytes.saturating_sub(1))
+                );
+            }
+            Ok(())
+        }
+        Command::Triage {
+            input,
+            task,
+            candidate_id,
+            min_gain,
+            max_confirmations,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
+            let report = analyze_triage(
+                &records,
+                task.as_deref(),
+                candidate_id.as_deref(),
+                min_gain,
+                max_confirmations,
+                noise.as_ref(),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                if max_bytes > 0 {
-                    println!(
-                        "{}",
-                        bound_markdown(&render_markdown(&brief), max_bytes.saturating_sub(1))
-                    );
-                }
+                print_triage(&report);
+            }
+            Ok(())
+        }
+        Command::Dream {
+            input,
+            task,
+            train_fraction,
+            permutations,
+            seed,
+            min_gain,
+            workers,
+            parallelism_penalty,
+            max_confirmations,
+            fallback_width,
+            hard_max_width,
+            cost_config,
+            noise_model,
+            output,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, true)?;
+            let replay = build_replay_config(
+                min_gain,
+                workers,
+                parallelism_penalty,
+                max_confirmations,
+                cost_config.as_deref(),
+                noise_model.as_deref(),
+            )?;
+            validate_cost_completeness(&records, replay.cost_config.as_ref())?;
+            let report = run_dream(
+                &records,
+                task.as_deref(),
+                &replay,
+                &DreamConfig {
+                    train_fraction,
+                    permutations,
+                    seed,
+                    fallback_width,
+                    hard_max_width,
+                },
+            );
+            let serialized = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = output {
+                fs::write(&path, format!("{serialized}\n"))
+                    .with_context(|| format!("write dream report {}", path.display()))?;
+            }
+            if json {
+                println!("{serialized}");
+            } else {
+                print_dream(&report);
             }
             Ok(())
         }
@@ -736,6 +869,116 @@ fn print_backtest(report: &BacktestReport) {
     }
     if !report.warnings.is_empty() {
         println!("warnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+/// Print deterministic post-evaluation triage actions and summary counts.
+fn print_triage(report: &TriageReport) {
+    let s = &report.summary;
+    println!(
+        "triage: noise_calibrated={} min_gain={:.2} max_confirmations={}",
+        report.noise_calibrated, report.min_gain, report.max_confirmations
+    );
+    println!(
+        "counts: promote={} confirm={} repair={} needs_calibration={} park={} reject={} unknown={} submitted={}",
+        s.promote,
+        s.confirm,
+        s.repair,
+        s.needs_calibration,
+        s.park,
+        s.reject,
+        s.unknown,
+        s.already_submitted
+    );
+    println!(
+        "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} reason",
+        "name", "round", "n", "rem", "mean", "action"
+    );
+    for item in report.items.iter().take(40) {
+        println!(
+            "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} {}",
+            item.name,
+            item.round,
+            item.samples,
+            item.remaining_confirmations,
+            format_optional(item.mean_delta, 3),
+            item.action.as_str(),
+            item.reason
+        );
+    }
+    if report.items.len() > 40 {
+        println!(
+            "... ({} more items; use --json for full list)",
+            report.items.len() - 40
+        );
+    }
+    if !report.warnings.is_empty() {
+        println!("warnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+/// Print offline dreaming policy ranking and prefix-safe next-round plans.
+fn print_dream(report: &DreamReport) {
+    println!("analysis_id: {}", report.analysis_id);
+    println!("ledger_digest: {}", report.ledger_digest);
+    println!(
+        "validation_mode: {} (train_worlds={}, test_worlds={})",
+        report.validation_mode, report.train_worlds, report.test_worlds
+    );
+    println!(
+        "fixed_baseline: train={} test={}",
+        format_optional(report.fixed_baseline_train, 4),
+        format_optional(report.fixed_baseline_test, 4)
+    );
+    println!("selected_policy: {}", report.selected_policy.name);
+    println!(
+        "{:<20} {:>10} {:>10} {:>10} {:>8} {:>8} {:>7} {:>7} {:>8}",
+        "policy", "train", "test", "vs_fixed", "tr_prb", "te_prb", "tr_grd", "te_grd", "p_val"
+    );
+    for item in &report.candidates {
+        let fmt_guard = |g: Option<bool>| match g {
+            Some(true) => "pass",
+            Some(false) => "fail",
+            None => "n/a",
+        };
+        println!(
+            "{:<20} {:>10} {:>10} {:>10} {:>8} {:>8} {:>7} {:>7} {:>8}",
+            item.policy.name,
+            format_optional(item.train_score, 4),
+            format_optional(item.test_score, 4),
+            format_optional(item.test_delta_vs_fixed, 4),
+            item.train_probes,
+            item.test_probes,
+            fmt_guard(item.train_guard),
+            fmt_guard(item.test_guard),
+            format_optional(item.p_value, 4)
+        );
+    }
+    if !report.next_round_plans.is_empty() {
+        println!("\nnext_round_plans:");
+        for plan in &report.next_round_plans {
+            println!(
+                "- [{}] mode={} new_probes={} confirm={} repair={} beta={:.2} plateau={} dup={:.1}% | {}",
+                plan.task_id,
+                plan.mode,
+                plan.recommended_new_probes,
+                plan.recommended_confirmations,
+                plan.recommended_repair_slots,
+                plan.recommended_beta,
+                plan.plateau_rounds,
+                plan.recent_duplicate_rate * 100.0,
+                plan.reason
+            );
+        }
+    }
+    if !report.warnings.is_empty() {
+        println!("\nwarnings:");
         for warning in &report.warnings {
             println!("- {warning}");
         }
