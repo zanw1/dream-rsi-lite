@@ -1,26 +1,46 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{stdout, BufWriter, Write};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{stdin, stdout, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
+use dream_rsi_lite::archive::{
+    allocate_parents, NicheArchive, ParentSelectionReport, SndrDiagnostic,
+};
 use dream_rsi_lite::audit::audit_with_expected_round;
 use dream_rsi_lite::backfill::extract_backfill_drafts;
 use dream_rsi_lite::backtest::{run_backtest, BacktestConfig, BacktestReport};
-use dream_rsi_lite::brief::{build_brief, render_markdown, BriefOptions};
-use dream_rsi_lite::chain::{append_to_chain, stamp_chain, verify_chain, ChainStatus};
+use dream_rsi_lite::brief::{
+    build_brief, build_scoped_brief, render_markdown, BriefOptions, ScopedBriefOptions,
+};
+use dream_rsi_lite::cas::append_record_locked;
+use dream_rsi_lite::chain::{stamp_chain, verify_chain, ChainStatus};
 use dream_rsi_lite::cost::CostConfig;
+use dream_rsi_lite::crossover::{discover_crossovers, CrossoverMode, CrossoverReport};
 use dream_rsi_lite::dedup::analyze_dedup;
+use dream_rsi_lite::diff_sketch::extract_diff_sketch;
 use dream_rsi_lite::dream::{run_dream, DreamConfig, DreamReport};
 use dream_rsi_lite::drift::{analyze_drift, DriftReport, DriftStatus};
+use dream_rsi_lite::harness::{
+    checkout_candidate, eval_workspace, init_workspace, next_assignment, run_round, CheckoutReport,
+    DriverKind, EvalReceipt, EvalRequest, HarnessConfig, InitReport, InitTarget, RunRoundOptions,
+    RunRoundReport, TokenUsage,
+};
+use dream_rsi_lite::hook::{evaluate_hook_payload, HookDialect};
 use dream_rsi_lite::intake::{
     decide_admission, AdmissionDecision, AdmissionPolicy, AdmissionStatus, CandidateIntake,
 };
 use dream_rsi_lite::load_ledger;
+use dream_rsi_lite::mcp::serve_mcp_stdio;
 use dream_rsi_lite::model::{
-    parse_json_with_field_diagnostics, parse_ledger_record_json, validate_parent_links,
+    parse_json_with_field_diagnostics, parse_ledger_record_json, validate_parent_links, DiffSketch,
+    LedgerRecord, Origin,
 };
 use dream_rsi_lite::replay::{replay_all, PolicyReport, ReplayConfig};
 use dream_rsi_lite::stats::{
@@ -34,6 +54,33 @@ enum TemplateProfile {
     Minimal,
     Recommended,
     Intake,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HookDialectArg {
+    Auto,
+    Claude,
+    Gemini,
+    Antigravity,
+}
+
+impl From<HookDialectArg> for HookDialect {
+    fn from(value: HookDialectArg) -> Self {
+        match value {
+            HookDialectArg::Auto => HookDialect::Auto,
+            HookDialectArg::Claude => HookDialect::Claude,
+            HookDialectArg::Gemini => HookDialect::Gemini,
+            HookDialectArg::Antigravity => HookDialect::Antigravity,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SelectParentsJson<'a> {
+    #[serde(flatten)]
+    selection: &'a ParentSelectionReport,
+    min_gain: f64,
+    archive: &'a NicheArchive,
 }
 
 #[derive(Debug, Parser)]
@@ -131,6 +178,14 @@ enum Command {
         #[arg(long)]
         noise_model: Option<PathBuf>,
         #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        inspiration: Option<String>,
+        #[arg(long)]
+        anti_anchor: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Classify candidates into deterministic post-evaluation noise-band actions.
@@ -195,6 +250,8 @@ enum Command {
     Admit {
         input: PathBuf,
         candidate: PathBuf,
+        #[arg(long)]
+        diff: Option<PathBuf>,
         #[arg(long, default_value_t = 0.65)]
         near_threshold: f64,
         #[arg(long)]
@@ -271,6 +328,162 @@ enum Command {
         strict: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Discover structurally orthogonal mechanical splice vs conditional dispatch crossover pairs.
+    Crossover {
+        input: PathBuf,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long)]
+        patches_dir: Option<PathBuf>,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a zero-embedding Niche-Elites archive and allocate parent/role slots.
+    SelectParents {
+        input: PathBuf,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        world_id: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long)]
+        niches: Option<usize>,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long)]
+        round: Option<u32>,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize a standalone or multi-agent Dream-RSI workspace with sealed protected paths.
+    Init {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value = "world-day-1")]
+        world_id: String,
+        #[arg(long)]
+        evaluator_cmd: Option<String>,
+        #[arg(long)]
+        evaluator_entrypoint: Option<String>,
+        #[arg(long)]
+        build_cmd: Option<String>,
+        #[arg(long, default_value = "s0,s1,s2,s3")]
+        seeds: String,
+        #[arg(long)]
+        protected: Option<String>,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
+        #[arg(long, default_value = "maximize")]
+        direction: String,
+        #[arg(long)]
+        no_git: bool,
+        #[arg(long, default_value = "standalone")]
+        targets: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select the next parent/role slot and render a bounded (<4 KB) anti-anchored brief.
+    Next {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        round: Option<u32>,
+        #[arg(long)]
+        checkout: bool,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Materialize a historical candidate (or baseline) into the workspace.
+    Checkout {
+        candidate_id: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute transactional anti-tamper check, diff-gate admission, AB-BA evaluation, and atomic commit.
+    Eval {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        sig: Option<String>,
+        #[arg(long)]
+        op: Option<String>,
+        #[arg(long)]
+        point: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long, default_value = "new")]
+        origin: String,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        family: Option<String>,
+        #[arg(long)]
+        round: Option<u32>,
+        #[arg(long, default_value_t = 0.65)]
+        near_threshold: f64,
+        #[arg(long)]
+        strict_near: bool,
+        #[arg(long)]
+        allow_review: bool,
+        #[arg(long)]
+        lease_token: Option<String>,
+        #[arg(long)]
+        usage_tokens: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Supervise parallel isolated worker worktrees for one exploration round.
+    RunRound {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
+        #[arg(long)]
+        cmd: Option<String>,
+        #[arg(long, default_value = "standalone")]
+        driver: String,
+        #[arg(long)]
+        round: Option<u32>,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the zero-dependency newline-delimited JSON-RPC 2.0 MCP server over stdio.
+    Mcp {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Evaluate a coding-agent pre-tool hook JSON payload on stdin and emit dialect-native deny JSON.
+    Hook {
+        #[arg(long, value_enum, default_value_t = HookDialectArg::Auto)]
+        dialect: HookDialectArg,
     },
 }
 
@@ -398,22 +611,40 @@ fn run(cli: Cli) -> Result<()> {
             max_confirmations,
             max_bytes,
             noise_model,
+            parent,
+            role,
+            inspiration,
+            anti_anchor,
             json,
         } => {
             let records = load_and_require_parent_links(&input, false)?;
             let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
-            let brief = build_brief(
-                &records,
-                &BriefOptions {
-                    task_filter: task.as_deref(),
-                    max_families,
-                    max_retired,
-                    max_retired_signatures,
-                    min_gain,
-                    max_confirmations,
-                    noise: noise.as_ref(),
-                },
-            );
+            let base = BriefOptions {
+                task_filter: task.as_deref(),
+                max_families,
+                max_retired,
+                max_retired_signatures,
+                min_gain,
+                max_confirmations,
+                noise: noise.as_ref(),
+            };
+            let use_scoped =
+                parent.is_some() || role.is_some() || inspiration.is_some() || anti_anchor;
+            let brief = if use_scoped {
+                let parsed_role = role.as_deref().map(parse_role_or_origin).transpose()?;
+                build_scoped_brief(
+                    &records,
+                    &ScopedBriefOptions {
+                        base,
+                        parent_id: parent.as_deref(),
+                        role: parsed_role,
+                        inspiration_id: inspiration.as_deref(),
+                        anti_anchor: true,
+                    },
+                )
+            } else {
+                build_brief(&records, &base)
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&brief)?);
             } else if max_bytes > 0 {
@@ -539,6 +770,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Admit {
             input,
             candidate,
+            diff,
             near_threshold,
             strict_near,
             quiet,
@@ -548,10 +780,20 @@ fn run(cli: Cli) -> Result<()> {
             let records = load_and_require_parent_links(&input, true)?;
             let raw = fs::read_to_string(&candidate)
                 .with_context(|| format!("read candidate {}", candidate.display()))?;
-            let intake: CandidateIntake =
+            let mut intake: CandidateIntake =
                 parse_json_with_field_diagnostics(&raw, "candidate intake")
                     .map_err(anyhow::Error::msg)
                     .with_context(|| format!("parse candidate {}", candidate.display()))?;
+            if let Some(diff_path) = diff.as_deref() {
+                let patch = fs::read_to_string(diff_path)
+                    .with_context(|| format!("read diff {}", diff_path.display()))?;
+                let sketch = extract_diff_sketch(&patch, intake.artifact_hash.as_deref());
+                let patch_sha = sketch.patch_sha256.clone();
+                intake.diff_sketch = Some(sketch);
+                if intake.artifact_hash.is_none() {
+                    intake.artifact_hash = Some(format!("sha256:{patch_sha}"));
+                }
+            }
             let decision = decide_admission(
                 &records,
                 &intake,
@@ -563,7 +805,7 @@ fn run(cli: Cli) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&decision)?);
             } else {
-                print_admission(&decision, quiet);
+                print_admission(&decision, intake.diff_sketch.as_ref(), quiet);
             }
             if let Some(path) = output {
                 fs::write(
@@ -679,11 +921,303 @@ fn run(cli: Cli) -> Result<()> {
                 && !report.groups.iter().any(|group| {
                     matches!(
                         group.status,
-                        DriftStatus::Stable | DriftStatus::DriftDetected
+                        DriftStatus::Stable
+                            | DriftStatus::DriftDetected
+                            | DriftStatus::TransientSpike
                     )
                 })
             {
                 std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Crossover {
+            input,
+            task,
+            min_gain,
+            top,
+            patches_dir,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
+            let patches = match patches_dir.as_deref() {
+                Some(dir) => load_patches_dir(dir, &records)?,
+                None => BTreeMap::new(),
+            };
+            let report = discover_crossovers(
+                &records,
+                &patches,
+                task.as_deref(),
+                min_gain,
+                noise.as_ref(),
+                top.max(1),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_crossover(&report);
+            }
+            Ok(())
+        }
+        Command::SelectParents {
+            input,
+            task,
+            world_id,
+            workers,
+            niches,
+            min_gain,
+            round,
+            seed,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
+            let archive =
+                NicheArchive::build(&records, &task, world_id.as_deref(), niches, noise.as_ref());
+            let resolved_round = round.unwrap_or_else(|| {
+                records
+                    .iter()
+                    .filter(|r| {
+                        r.task_id == task && world_id.as_deref().is_none_or(|w| r.world_id == w)
+                    })
+                    .map(|r| r.round)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .max(1)
+            });
+            let selection = allocate_parents(
+                &archive,
+                &records,
+                workers.max(1),
+                resolved_round,
+                seed,
+                noise.as_ref(),
+            );
+            if json {
+                let payload = SelectParentsJson {
+                    selection: &selection,
+                    min_gain,
+                    archive: &archive,
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_select_parents(&archive, &selection, min_gain);
+            }
+            Ok(())
+        }
+        Command::Init {
+            dir,
+            task,
+            world_id,
+            evaluator_cmd,
+            evaluator_entrypoint,
+            build_cmd,
+            seeds,
+            protected,
+            min_gain,
+            max_confirmations,
+            direction,
+            no_git,
+            targets,
+            json,
+        } => {
+            let resolved_eval_cmd = match evaluator_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cmd) => cmd.to_string(),
+                None => {
+                    if evaluator_entrypoint
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        "{sealed_evaluator}".to_string()
+                    } else {
+                        bail!(
+                            "--evaluator-cmd is required (or specify --evaluator-entrypoint <relpath>)"
+                        );
+                    }
+                }
+            };
+            let parsed_seeds: Vec<String> = seeds
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let parsed_protected: Vec<String> = protected
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut parsed_targets = Vec::new();
+            for item in targets.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                parsed_targets.push(InitTarget::from_str(item)?);
+            }
+            if parsed_targets.is_empty() {
+                parsed_targets.push(InitTarget::Standalone);
+            }
+            let cfg = HarnessConfig {
+                task_id: task,
+                world_id,
+                direction,
+                min_gain,
+                max_confirmations,
+                build_cmd,
+                evaluator_cmd: resolved_eval_cmd,
+                evaluator_entrypoint,
+                seeds: parsed_seeds,
+                protected_paths: parsed_protected,
+                no_git,
+                ..HarnessConfig::default()
+            };
+            let report = init_workspace(&dir, cfg, &parsed_targets)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_init_report(&report);
+            }
+            Ok(())
+        }
+        Command::Next {
+            dir,
+            round,
+            checkout,
+            seed,
+            json,
+        } => {
+            let report = next_assignment(&dir, round, checkout, seed)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.brief_markdown);
+            }
+            Ok(())
+        }
+        Command::Checkout {
+            candidate_id,
+            dir,
+            force,
+            json,
+        } => {
+            let report = checkout_candidate(&dir, &candidate_id, force)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_checkout_report(&report);
+            }
+            Ok(())
+        }
+        Command::Eval {
+            dir,
+            name,
+            sig,
+            op,
+            point,
+            desc,
+            origin,
+            parent,
+            family,
+            round,
+            near_threshold,
+            strict_near,
+            allow_review,
+            lease_token,
+            usage_tokens,
+            actor,
+            json,
+        } => {
+            let parsed_origin = parse_role_or_origin(&origin)?;
+            let parsed_usage = usage_tokens
+                .as_deref()
+                .map(parse_usage_tokens)
+                .transpose()?;
+            let resolved_lease = lease_token.or_else(|| {
+                std::env::var("DREAM_RSI_LEASE_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let req = EvalRequest {
+                name,
+                signature: sig,
+                description: desc,
+                core_operator: op,
+                intervention_point: point,
+                origin: parsed_origin,
+                parent_id: parent,
+                route_family_id: family,
+                round,
+                actor,
+                lease_token: resolved_lease,
+                near_threshold,
+                strict_near,
+                allow_review,
+                usage: parsed_usage,
+                ..EvalRequest::default()
+            };
+            let receipt = eval_workspace(&dir, req, None, None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                print_eval_receipt(&receipt);
+            }
+            stdout().flush()?;
+            if receipt.exit_code != 0 {
+                std::process::exit(receipt.exit_code);
+            }
+            Ok(())
+        }
+        Command::RunRound {
+            dir,
+            workers,
+            cmd,
+            driver,
+            round,
+            seed,
+            json,
+        } => {
+            let opts = RunRoundOptions {
+                workers: workers.max(1),
+                round,
+                seed,
+                driver: DriverKind::from_str(&driver)?,
+                cmd,
+                ..RunRoundOptions::default()
+            };
+            let report = run_round(&dir, opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_run_round(&report);
+            }
+            Ok(())
+        }
+        Command::Mcp { dir } => serve_mcp_stdio(&dir),
+        Command::Hook { dialect } => {
+            let mut raw = String::new();
+            stdin()
+                .read_to_string(&mut raw)
+                .context("read hook payload from stdin")?;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let outcome = evaluate_hook_payload(&raw, dialect.into(), &cwd);
+            if !outcome.stdout_json.is_empty() {
+                println!("{}", outcome.stdout_json);
+                stdout().flush()?;
+            }
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
             }
             Ok(())
         }
@@ -722,23 +1256,13 @@ fn import_ledger(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Append one evaluated canonical record without rewriting the existing log.
+/// Append one evaluated canonical record atomically under an exclusive file lock.
 fn append_record(
     ledger: &Path,
     record_path: &Path,
     actor: Option<&str>,
     recorded_at: Option<&str>,
 ) -> Result<()> {
-    if !ledger.exists() {
-        File::create(ledger).with_context(|| format!("create ledger {}", ledger.display()))?;
-    }
-    let mut records = load_ledger(ledger)?;
-    let chain = verify_chain(&records);
-    if records.is_empty() && chain.status == ChainStatus::Unhashed {
-        // An empty file is a valid genesis state.
-    } else if chain.status != ChainStatus::Valid {
-        bail!("append requires a valid hash-chained ledger; run import first");
-    }
     let raw = fs::read_to_string(record_path)
         .with_context(|| format!("read record {}", record_path.display()))?;
     let mut record = parse_ledger_record_json(&raw)
@@ -750,24 +1274,7 @@ fn append_record(
     if record.recorded_at.is_none() {
         record.recorded_at = recorded_at.map(ToOwned::to_owned);
     }
-    record.validate()?;
-    if records
-        .iter()
-        .any(|existing| existing.candidate_id == record.candidate_id)
-    {
-        bail!("candidate `{}` already exists", record.candidate_id);
-    }
-    append_to_chain(&mut record, &records)?;
-    records.push(record.clone());
-    validate_parent_links(&records)?;
-
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(ledger)
-        .with_context(|| format!("open ledger for append {}", ledger.display()))?;
-    serde_json::to_writer(&mut file, &record)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    append_record_locked(ledger, None, &mut record)?;
     println!(
         "appended {} at seq {} -> {}",
         record.candidate_id,
@@ -1168,6 +1675,15 @@ fn print_backtest(report: &BacktestReport) {
         "worlds: train={} test={}",
         report.train_worlds, report.test_worlds
     );
+    if let Some(mode) = &report.permutation_mode {
+        println!("permutation_mode: {mode}");
+    }
+    if let Some(z) = report.prequential_z {
+        println!("prequential_z: {z:.4}");
+    }
+    if let Some(sndr) = &report.sndr_diagnostic {
+        print_sndr_diagnostic(sndr);
+    }
     if let Some(split) = &report.time_split {
         println!(
             "selected_on_train: {}",
@@ -1213,6 +1729,7 @@ fn print_backtest(report: &BacktestReport) {
 /// Print deterministic post-evaluation triage actions and summary counts.
 fn print_triage(report: &TriageReport) {
     let s = &report.summary;
+    let show_llr = report.items.iter().any(|item| item.llr.is_some());
     println!(
         "triage: noise_calibrated={} min_gain={:.2} max_confirmations={}",
         report.noise_calibrated, report.min_gain, report.max_confirmations
@@ -1228,21 +1745,42 @@ fn print_triage(report: &TriageReport) {
         s.unknown,
         s.already_submitted
     );
-    println!(
-        "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} reason",
-        "name", "round", "n", "rem", "mean", "action"
-    );
-    for item in report.items.iter().take(40) {
+    if show_llr {
         println!(
-            "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} {}",
-            item.name,
-            item.round,
-            item.samples,
-            item.remaining_confirmations,
-            format_optional(item.mean_delta, 3),
-            item.action.as_str(),
-            item.reason
+            "{:<18} {:>5} {:>4} {:>4} {:>10} {:>9} {:>18} reason",
+            "name", "round", "n", "rem", "mean", "llr", "action"
         );
+    } else {
+        println!(
+            "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} reason",
+            "name", "round", "n", "rem", "mean", "action"
+        );
+    }
+    for item in report.items.iter().take(40) {
+        if show_llr {
+            println!(
+                "{:<18} {:>5} {:>4} {:>4} {:>10} {:>9} {:>18} {}",
+                item.name,
+                item.round,
+                item.samples,
+                item.remaining_confirmations,
+                format_optional(item.mean_delta, 3),
+                format_optional(item.llr, 3),
+                item.action.as_str(),
+                item.reason
+            );
+        } else {
+            println!(
+                "{:<18} {:>5} {:>4} {:>4} {:>10} {:>18} {}",
+                item.name,
+                item.round,
+                item.samples,
+                item.remaining_confirmations,
+                format_optional(item.mean_delta, 3),
+                item.action.as_str(),
+                item.reason
+            );
+        }
     }
     if report.items.len() > 40 {
         println!(
@@ -1266,6 +1804,15 @@ fn print_dream(report: &DreamReport) {
         "validation_mode: {} (train_worlds={}, test_worlds={})",
         report.validation_mode, report.train_worlds, report.test_worlds
     );
+    if let Some(mode) = &report.permutation_mode {
+        println!("permutation_mode: {mode}");
+    }
+    if let Some(z) = report.prequential_z {
+        println!("prequential_z: {z:.4}");
+    }
+    if let Some(sndr) = &report.sndr_diagnostic {
+        print_sndr_diagnostic(sndr);
+    }
     println!(
         "fixed_baseline: train={} test={}",
         format_optional(report.fixed_baseline_train, 4),
@@ -1343,25 +1890,34 @@ fn print_dream(report: &DreamReport) {
     }
 }
 
-/// Print drift groups and whether a new world version is recommended.
+/// Print drift groups with CUSUM/EWMA diagnostics and new-world advice.
 fn print_drift(report: &DriftReport) {
     println!(
-        "{:<18} {:<44} {:>5} {:>5} {:>12} {:>12} {:>16}",
-        "task", "group", "n", "times", "early", "late", "status"
+        "{:<18} {:<40} {:>4} {:>5} {:>10} {:>10} {:>10} {:>8} {:>6} {:>15}",
+        "task", "group", "n", "times", "early", "late", "cusum_peak", "ewma_z", "onset", "status"
     );
     for group in &report.groups {
+        let onset = group
+            .onset_index
+            .map(|idx| idx.to_string())
+            .unwrap_or_else(|| "-".to_string());
         println!(
-            "{:<18} {:<44} {:>5} {:>5} {:>12} {:>12} {:>16}",
+            "{:<18} {:<40} {:>4} {:>5} {:>10} {:>10} {:>10} {:>8} {:>6} {:>15}",
             group.task_id,
             group.group_id,
             group.observations,
             group.temporal_positions,
             format_optional(group.early_mean, 3),
             format_optional(group.late_mean, 3),
+            format_optional(group.cusum_peak, 3),
+            format_optional(group.ewma_z, 3),
+            onset,
             format!("{:?}", group.status)
         );
         if group.suggest_new_world {
             println!("  -> drift detected; create a new world_id/world_version before pooling");
+        } else if group.status == DriftStatus::TransientSpike {
+            println!("  -> transient spike detected and recovered; keep current world_id");
         }
     }
     if !report.warnings.is_empty() {
@@ -1495,7 +2051,7 @@ fn print_candidate(
 }
 
 /// Print the intake decision and the exact evidence behind a result.
-fn print_admission(decision: &AdmissionDecision, quiet: bool) {
+fn print_admission(decision: &AdmissionDecision, diff_sketch: Option<&DiffSketch>, quiet: bool) {
     println!("status: {:?}", decision.status);
     println!("gate_version: {}", decision.gate_version);
     println!(
@@ -1507,6 +2063,15 @@ fn print_admission(decision: &AdmissionDecision, quiet: bool) {
         "signature: {}",
         decision.normalized_signature.as_deref().unwrap_or("-")
     );
+    if let Some(sketch) = diff_sketch {
+        println!(
+            "diff_sketch: patch_sha256={} hunks={} added_tokens={} winnow_skel={}",
+            sketch.patch_sha256,
+            sketch.hunks.len(),
+            sketch.added_tokens_count,
+            sketch.winnow_skel.len()
+        );
+    }
     if !decision.exact_artifact_matches.is_empty() {
         println!(
             "exact artifact matches: {}",
@@ -1567,6 +2132,360 @@ fn print_admission(decision: &AdmissionDecision, quiet: bool) {
         for msg in &decision.info {
             println!("info: {msg}");
         }
+    }
+}
+
+/// Parse a CLI role/origin string into the canonical `Origin` enum.
+fn parse_role_or_origin(raw: &str) -> Result<Origin> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "new" | "explore" => Ok(Origin::New),
+        "refine" => Ok(Origin::Refine),
+        "repair" => Ok(Origin::Repair),
+        "combination" | "crossover" => Ok(Origin::Combination),
+        "unknown" => Ok(Origin::Unknown),
+        other => bail!(
+            "unknown role/origin `{other}`; expected one of new|explore|refine|repair|combination|crossover"
+        ),
+    }
+}
+
+/// Format an `Origin` enum concisely for CLI tables.
+fn origin_label(origin: Origin) -> &'static str {
+    match origin {
+        Origin::New => "new",
+        Origin::Refine => "refine",
+        Origin::Repair => "repair",
+        Origin::Combination => "combination",
+        Origin::Unknown => "unknown",
+    }
+}
+
+/// Parse comma-separated LLM token counters `<in,cache,out,reason>` into `TokenUsage`.
+fn parse_usage_tokens(raw: &str) -> Result<TokenUsage> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        bail!("--usage-tokens expects 1..=4 comma-separated integers: <in,cache,out,reason>");
+    }
+    let parse_opt = |idx: usize, field: &str| -> Result<Option<u64>> {
+        let Some(seg) = parts.get(idx).map(|s| s.trim()) else {
+            return Ok(None);
+        };
+        if seg.is_empty() {
+            return Ok(None);
+        }
+        let value = seg
+            .parse::<u64>()
+            .with_context(|| format!("invalid integer for `{field}` in --usage-tokens"))?;
+        Ok(Some(value))
+    };
+    Ok(TokenUsage {
+        input_tokens: parse_opt(0, "input_tokens")?,
+        cache_read_input_tokens: parse_opt(1, "cache_read_input_tokens")?,
+        output_tokens: parse_opt(2, "output_tokens")?,
+        reasoning_output_tokens: parse_opt(3, "reasoning_output_tokens")?,
+    }
+    .normalized())
+}
+
+/// Recursively load `.patch` / `.diff` files from `dir` keyed by SHA-256 digest,
+/// CAS path digest, filename stem, and matching ledger candidate IDs.
+fn load_patches_dir(dir: &Path, records: &[LedgerRecord]) -> Result<BTreeMap<String, String>> {
+    if !dir.exists() {
+        bail!("patches directory {} does not exist", dir.display());
+    }
+    let mut candidate_to_sha: BTreeMap<&str, &str> = BTreeMap::new();
+    for record in records {
+        if let Some(sketch) = &record.diff_sketch {
+            if !sketch.patch_sha256.is_empty() {
+                candidate_to_sha.insert(record.candidate_id.as_str(), sketch.patch_sha256.as_str());
+                candidate_to_sha.insert(record.name.as_str(), sketch.patch_sha256.as_str());
+            }
+        }
+    }
+
+    let mut patches = BTreeMap::new();
+    collect_patches_recursive(dir, &candidate_to_sha, &mut patches)?;
+    Ok(patches)
+}
+
+/// Walk `dir` recursively to collect `.patch` and `.diff` files into `out`.
+fn collect_patches_recursive(
+    dir: &Path,
+    candidate_to_sha: &BTreeMap<&str, &str>,
+    out: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read patches dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_patches_recursive(&path, candidate_to_sha, out)?;
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("patch" | "diff")) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let content_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+        out.insert(content_sha, text.clone());
+
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if !stem.is_empty() {
+                out.insert(stem.to_string(), text.clone());
+                if let Some(parent_name) = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    if parent_name.len() == 2
+                        && stem.len() == 62
+                        && parent_name.chars().all(|c| c.is_ascii_hexdigit())
+                        && stem.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        out.insert(format!("{parent_name}{stem}"), text.clone());
+                    }
+                }
+                if let Some(&mapped_sha) = candidate_to_sha.get(stem) {
+                    out.insert(mapped_sha.to_string(), text);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Print 1-step myopic SNDR off-policy diagnostic metrics with explicit scope label.
+fn print_sndr_diagnostic(sndr: &SndrDiagnostic) {
+    println!(
+        "sndr_diagnostic: sndr={:.4} snips={:.4} dm={:.4} logged_mean={:.4} n={} n_eff={:.2}/{:.2} promotable={} [{}]",
+        sndr.sndr_estimate,
+        sndr.snips_estimate,
+        sndr.dm_estimate,
+        sndr.logged_mean,
+        sndr.logged_samples,
+        sndr.n_eff,
+        sndr.n_eff_threshold,
+        sndr.promotable,
+        sndr.scope_label
+    );
+}
+
+/// Print discovered orthogonal crossover pairs (`MechanicalSplice` vs `ConditionalDispatch`).
+fn print_crossover(report: &CrossoverReport) {
+    println!(
+        "crossover: task={} min_gain={:.2} considered={} pairs_evaluated={} discovered={}",
+        report.task_filter.as_deref().unwrap_or("*"),
+        report.min_gain,
+        report.candidates_considered,
+        report.pairs_evaluated,
+        report.candidates.len()
+    );
+    if report.candidates.is_empty() {
+        println!("no orthogonal crossover candidates discovered");
+        return;
+    }
+    println!(
+        "{:<18} {:<18} {:<20} {:>9} {:>10} {:>8} {:>9} synth",
+        "left", "right", "mode", "g_splice", "g_dispatch", "synergy", "skel_jac"
+    );
+    for cand in &report.candidates {
+        let mode_str = match cand.mode {
+            CrossoverMode::MechanicalSplice => "mechanical_splice",
+            CrossoverMode::ConditionalDispatch => "conditional_dispatch",
+        };
+        let synth_info = match cand.synthesized_patch.as_deref() {
+            Some(patch) => format!("yes({}B)", patch.len()),
+            None => "no".to_string(),
+        };
+        println!(
+            "{:<18} {:<18} {:<20} {:>9.3} {:>10.3} {:>8.3} {:>9.3} {}",
+            cand.left_candidate_id,
+            cand.right_candidate_id,
+            mode_str,
+            cand.g_splice,
+            cand.g_dispatch,
+            cand.synergy_score,
+            cand.skeleton_jaccard,
+            synth_info
+        );
+        println!(
+            "  pair: {} ({}) + {} ({}) | {}",
+            cand.left_name,
+            cand.left_family_id,
+            cand.right_name,
+            cand.right_family_id,
+            cand.guidance
+        );
+        if !cand.shared_regimes.is_empty() {
+            println!("  regimes: {}", cand.shared_regimes.join(", "));
+        }
+    }
+}
+
+/// Print Niche-Elites archive summary and allocated parent/role worker slots.
+fn print_select_parents(archive: &NicheArchive, report: &ParentSelectionReport, min_gain: f64) {
+    println!(
+        "select-parents: task={} world={} round={} workers={} niches={}/{} pareto_stones={} repair_pool={} min_gain={:.2} propensity_floor={:.4}",
+        report.task_id,
+        archive.world_id.as_deref().unwrap_or("*"),
+        report.round,
+        report.workers,
+        report.occupied_niches,
+        report.k_target,
+        archive.pareto_stones.len(),
+        archive.repair_pool.len(),
+        min_gain,
+        report.propensity_floor
+    );
+    println!(
+        "gen_arm: successes={} failures={} utility={:.3}",
+        report.gen_successes, report.gen_failures, report.gen_utility
+    );
+    if !archive.elites.is_empty() {
+        println!("niche_elites:");
+        for elite in &archive.elites {
+            println!(
+                "  {:<24} cand={:<18} mu_eb={:>7.3} raw={:>7.3} n={} diff_lines={} locus={}",
+                elite.niche_id,
+                elite.candidate_id,
+                elite.mu_eb,
+                elite.raw_mean,
+                elite.samples,
+                elite.diff_lines,
+                elite.locus_key
+            );
+        }
+    }
+    println!(
+        "{:>4} {:<12} {:<20} {:<20} {:<24} {:>10}",
+        "slot", "role", "parent_id", "inspiration_id", "niche_id", "propensity"
+    );
+    for slot in &report.slots {
+        println!(
+            "{:>4} {:<12} {:<20} {:<20} {:<24} {:>10.4}",
+            slot.slot,
+            origin_label(slot.role),
+            slot.parent_id.as_deref().unwrap_or("-"),
+            slot.inspiration_id.as_deref().unwrap_or("-"),
+            slot.niche_id.as_deref().unwrap_or("-"),
+            slot.selection_propensity
+        );
+    }
+}
+
+/// Print concise workspace initialization summary.
+fn print_init_report(report: &InitReport) {
+    println!(
+        "initialized dream-rsi workspace: {}",
+        report.workspace_root.display()
+    );
+    println!("state_dir: {}", report.state_dir.display());
+    println!("config: {}", report.config_path.display());
+    println!("ledger: {}", report.ledger_path.display());
+    println!(
+        "mode: {} (sealed_files={}, baseline_snapshot_files={})",
+        if report.no_git {
+            "no-git-snapshot"
+        } else {
+            "git"
+        },
+        report.sealed_files,
+        report.baseline_snapshot_files
+    );
+    if !report.files_written.is_empty() {
+        println!("scaffolded files ({}):", report.files_written.len());
+        for path in &report.files_written {
+            println!("  - {}", path.display());
+        }
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+}
+
+/// Print concise candidate checkout summary.
+fn print_checkout_report(report: &CheckoutReport) {
+    println!(
+        "checked out {} in {} (mode={}, base_rev={}, patch_applied={}, restored_files={})",
+        report.candidate_id,
+        report.workspace_root.display(),
+        report.mode,
+        report.base_rev.as_deref().unwrap_or("-"),
+        report.patch_applied,
+        report.restored_files
+    );
+}
+
+/// Print concise transactional `eval` receipt.
+fn print_eval_receipt(receipt: &EvalReceipt) {
+    println!("status: {:?}", receipt.status);
+    println!(
+        "candidate_id: {}",
+        receipt.candidate_id.as_deref().unwrap_or("-")
+    );
+    println!(
+        "patch_sha256: {} (diff_lines={})",
+        receipt.patch_sha256.as_deref().unwrap_or("-"),
+        receipt.diff_lines
+    );
+    println!(
+        "mean_delta: {} (seeds_run={}, early_stopped={})",
+        format_optional(receipt.mean_delta, 4),
+        receipt.seeds_run,
+        receipt.early_stopped
+    );
+    if let Some(llr) = receipt.llr {
+        println!("llr: {llr:.4}");
+    }
+    if let Some(triage) = &receipt.triage {
+        println!("triage: {} ({})", triage.action.as_str(), triage.reason);
+    }
+    if !receipt.tampered_paths.is_empty() {
+        println!("tampered_paths: {}", receipt.tampered_paths.join(", "));
+    }
+    if receipt.drift_detected {
+        println!("drift_detected: true (consider starting a new world_id)");
+    }
+    if receipt.reverted {
+        println!("reverted: true");
+    }
+    if let Some(sha) = &receipt.stderr_cas_sha256 {
+        println!("stderr_cas_sha256: {sha}");
+    }
+    println!("message: {}", receipt.message);
+}
+
+/// Print parallel round execution summary across all worker slots.
+fn print_run_round(report: &RunRoundReport) {
+    println!(
+        "run-round: task={} world={} round={} workers={}",
+        report.task_id, report.world_id, report.round, report.workers
+    );
+    println!(
+        "{:>4} {:<12} {:<18} {:>9} {:<18} {:<18} {:>10} error",
+        "slot", "role", "parent_id", "auto_eval", "candidate_id", "eval_status", "mean_delta"
+    );
+    for res in &report.results {
+        let status_str = res
+            .eval_status
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{:>4} {:<12} {:<18} {:>9} {:<18} {:<18} {:>10} {}",
+            res.slot,
+            origin_label(res.role),
+            res.parent_id.as_deref().unwrap_or("-"),
+            res.auto_evaluated,
+            res.committed_candidate_id.as_deref().unwrap_or("-"),
+            status_str,
+            format_optional(res.mean_delta, 4),
+            res.error.as_deref().unwrap_or("-")
+        );
     }
 }
 
