@@ -614,8 +614,23 @@ fn multi_world_example_passes_full_pipeline() {
         .assert()
         .success();
 
+    let triage_out = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["triage", ledger, "--noise-model", noise.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(triage_out.status.success());
+    let triage_stdout = String::from_utf8(triage_out.stdout).unwrap();
+    assert!(
+        triage_stdout.contains("promote=1") && triage_stdout.contains("paged-arena-v2"),
+        "expected paged-arena-v2 to promote in triage output:\n{triage_stdout}"
+    );
+    assert!(
+        !triage_stdout.contains("-inf") && !triage_stdout.contains("inf]"),
+        "triage output must never print infinite CI bounds:\n{triage_stdout}"
+    );
+
     for cmd in [
-        vec!["triage", ledger, "--noise-model", noise.to_str().unwrap()],
         vec![
             "replay",
             ledger,

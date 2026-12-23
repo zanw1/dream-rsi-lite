@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{EvaluationRecord, LedgerRecord, PairingSchedule};
-use crate::stats::{classify_evidence_va_sprt, EvidenceState, NoiseModel, SequentialConfig};
+use crate::stats::{
+    classify_evidence_sequential, classify_evidence_va_sprt, EvidenceState, NoiseModel,
+    SequentialConfig,
+};
 
 /// Deterministic post-evaluation action for a candidate under sequential
 /// noise-band control.
@@ -204,6 +207,26 @@ fn calibrate_cross_rung_by_task(records: &[LedgerRecord]) -> BTreeMap<&str, Task
         .collect()
 }
 
+/// Compute finite fallback confidence bounds via the sequential Student-t
+/// interval whenever the anytime NIG CS is infinite at very small df.
+fn fallback_finite_ci(
+    deltas: &[f64],
+    min_gain: f64,
+    noise: Option<&NoiseModel>,
+    planned_looks: usize,
+) -> (Option<f64>, Option<f64>) {
+    match classify_evidence_sequential(deltas, min_gain, noise, planned_looks) {
+        EvidenceState::Gain { lower, upper, .. }
+        | EvidenceState::NoGain { lower, upper, .. }
+        | EvidenceState::Inconclusive { lower, upper, .. }
+            if lower.is_finite() && upper.is_finite() =>
+        {
+            (Some(lower), Some(upper))
+        }
+        _ => (None, None),
+    }
+}
+
 /// Estimate standard error for micro-rung futility gating from calibrated noise,
 /// empirical cross-rung residuals, and micro-rung replicate/case dispersion.
 fn estimate_micro_sigma(
@@ -317,6 +340,25 @@ pub fn analyze_triage(
             (ev, llr, full_deltas.len(), false, None)
         };
 
+        let (ci_lower, ci_upper) = match evidence {
+            EvidenceState::Gain { lower, upper, .. }
+            | EvidenceState::NoGain { lower, upper, .. } => {
+                if lower.is_finite() && upper.is_finite() {
+                    (Some(lower), Some(upper))
+                } else {
+                    fallback_finite_ci(&full_deltas, min_gain, noise, planned_looks)
+                }
+            }
+            EvidenceState::Inconclusive { lower, upper, .. } => {
+                if lower.is_finite() && upper.is_finite() {
+                    (Some(lower), Some(upper))
+                } else {
+                    fallback_finite_ci(&full_deltas, min_gain, noise, planned_looks)
+                }
+            }
+            EvidenceState::Point { .. } | EvidenceState::Unknown => (None, None),
+        };
+
         let mean_opt = evidence.mean();
         let is_low_or_missing = mean_opt.is_none_or(|value| value < min_gain);
 
@@ -384,22 +426,31 @@ pub fn analyze_triage(
                         llr.unwrap_or(0.0)
                     ),
                 ),
-                EvidenceState::NoGain { upper, .. } => (
-                    TriageAction::Reject,
-                    0,
-                    format!(
-                        "VA-SPRT rejected (LLR={:.3}, upper CI {upper:.3}, min_gain {min_gain:.3})",
-                        llr.unwrap_or(0.0)
-                    ),
-                ),
-                EvidenceState::Inconclusive { lower, upper, .. } => {
+                EvidenceState::NoGain { .. } => {
+                    let upper_label = ci_upper
+                        .map(|u| format!("{u:.3}"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    (
+                        TriageAction::Reject,
+                        0,
+                        format!(
+                            "VA-SPRT rejected (LLR={:.3}, upper CI {upper_label}, min_gain {min_gain:.3})",
+                            llr.unwrap_or(0.0)
+                        ),
+                    )
+                }
+                EvidenceState::Inconclusive { .. } => {
+                    let band_str = match (ci_lower, ci_upper) {
+                        (Some(lo), Some(hi)) => format!("[{lo:.3}, {hi:.3}]"),
+                        _ => "[n/a]".to_string(),
+                    };
                     if samples < planned_looks {
                         let remaining = planned_looks - samples;
                         (
                             TriageAction::Confirm,
                             remaining,
                             format!(
-                                "CI [{lower:.3}, {upper:.3}] inconclusive for min_gain {min_gain:.3}; {remaining} confirmation(s) left"
+                                "CI {band_str} inconclusive for min_gain {min_gain:.3}; {remaining} confirmation(s) left"
                             ),
                         )
                     } else {
@@ -407,7 +458,7 @@ pub fn analyze_triage(
                             TriageAction::Park,
                             0,
                             format!(
-                                "reached planned look limit ({planned_looks}) while still inside noise band [{lower:.3}, {upper:.3}]; stop re-probing"
+                                "reached planned look limit ({planned_looks}) while still inside noise band {band_str}; stop re-probing"
                             ),
                         )
                     }
@@ -433,15 +484,6 @@ pub fn analyze_triage(
             reason.push_str("; note: fail_class=fixable");
         }
 
-        let (ci_lower, ci_upper) = match evidence {
-            EvidenceState::Gain { lower, upper, .. }
-            | EvidenceState::NoGain { lower, upper, .. }
-            | EvidenceState::Inconclusive { lower, upper, .. } => (
-                lower.is_finite().then_some(lower),
-                upper.is_finite().then_some(upper),
-            ),
-            EvidenceState::Point { .. } | EvidenceState::Unknown => (None, None),
-        };
         summary.record(action);
         items.push(CandidateTriage {
             candidate_id: record.candidate_id.clone(),

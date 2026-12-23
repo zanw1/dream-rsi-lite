@@ -2123,7 +2123,7 @@ fn execute_worker_slot(
             opts.driver,
             opts.cmd.as_deref(),
             &wt_dir,
-            common_dir,
+            common_dir.or(Some(state_dir)),
             &brief_md,
         )?;
         let env_vars = vec![
@@ -3529,29 +3529,42 @@ export default function registerDreamRsi(pi: any): void {
         signature: { type: "string" },
         core_operator: { type: "string" },
         intervention_point: { type: "string" },
+        description: { type: "string" },
         origin: { type: "string" },
         parent_id: { type: "string" },
+        route_family_id: { type: "string" },
       },
     },
-    async execute(args: any, ctx: any) {
+    async execute(...callArgs: any[]) {
+      const is5 = typeof callArgs[0] === "string";
+      const args = (is5 ? callArgs[1] : callArgs[0]) ?? {};
+      const ctx = is5 ? callArgs[4] : callArgs[1];
       const cliArgs = ["eval", "--json", "--name", String(args.name)];
-      if (args.signature) cliArgs.push("--signature", String(args.signature));
-      if (args.core_operator) cliArgs.push("--core-operator", String(args.core_operator));
+      if (args.signature) cliArgs.push("--sig", String(args.signature));
+      if (args.core_operator) cliArgs.push("--op", String(args.core_operator));
       if (args.intervention_point) {
-        cliArgs.push("--intervention-point", String(args.intervention_point));
+        cliArgs.push("--point", String(args.intervention_point));
       }
+      if (args.description) cliArgs.push("--desc", String(args.description));
       if (args.origin) cliArgs.push("--origin", String(args.origin));
-      if (args.parent_id) cliArgs.push("--parent-id", String(args.parent_id));
-      if (sessionUsage.inputTokens > 0) {
-        cliArgs.push("--input-tokens", String(sessionUsage.inputTokens));
-      }
-      if (sessionUsage.cacheReadInputTokens > 0) {
-        cliArgs.push("--cache-read-input-tokens", String(sessionUsage.cacheReadInputTokens));
-      }
-      if (sessionUsage.outputTokens > 0) {
-        cliArgs.push("--output-tokens", String(sessionUsage.outputTokens));
+      if (args.parent_id) cliArgs.push("--parent", String(args.parent_id));
+      if (args.route_family_id) cliArgs.push("--family", String(args.route_family_id));
+      if (
+        sessionUsage.inputTokens > 0 ||
+        sessionUsage.cacheReadInputTokens > 0 ||
+        sessionUsage.outputTokens > 0
+      ) {
+        cliArgs.push(
+          "--usage-tokens",
+          `${sessionUsage.inputTokens},${sessionUsage.cacheReadInputTokens},${sessionUsage.outputTokens},0`,
+        );
       }
       const res = runDreamCli(cliArgs, ctx?.cwd);
+      if (res.ok) {
+        sessionUsage.inputTokens = 0;
+        sessionUsage.cacheReadInputTokens = 0;
+        sessionUsage.outputTokens = 0;
+      }
       return { content: [{ type: "text", text: res.stdout || res.stderr }], isError: !res.ok };
     },
   });
@@ -3564,7 +3577,10 @@ export default function registerDreamRsi(pi: any): void {
       required: ["candidate_id"],
       properties: { candidate_id: { type: "string" } },
     },
-    async execute(args: any, ctx: any) {
+    async execute(...callArgs: any[]) {
+      const is5 = typeof callArgs[0] === "string";
+      const args = (is5 ? callArgs[1] : callArgs[0]) ?? {};
+      const ctx = is5 ? callArgs[4] : callArgs[1];
       const res = runDreamCli(["show", "--json", "--candidate-id", String(args.candidate_id)], ctx?.cwd);
       return { content: [{ type: "text", text: res.stdout || res.stderr }], isError: !res.ok };
     },
@@ -4488,11 +4504,30 @@ fi
             json!("dream-rsi hook --dialect antigravity")
         );
 
-        // Pi extension contains dual cacheRead/cache_read handling and ctx.newSession.
+        // Pi extension contains dual cacheRead/cache_read handling, ctx.newSession,
+        // 5-arg execute compatibility, and exact `dream-rsi eval` CLI flags.
         let pi_ts = fs::read_to_string(root.join(".pi/extensions/dream-rsi.ts")).unwrap();
         assert!(pi_ts.contains("cacheRead"));
         assert!(pi_ts.contains("cache_read"));
         assert!(pi_ts.contains("ctx?.newSession"));
+        assert!(pi_ts.contains("typeof callArgs[0] === \"string\""));
+        for flag in ["--sig", "--op", "--point", "--parent", "--usage-tokens"] {
+            assert!(pi_ts.contains(flag), "pi extension missing flag `{flag}`");
+        }
+        for bad_flag in [
+            "--signature",
+            "--core-operator",
+            "--intervention-point",
+            "--parent-id",
+            "--input-tokens",
+            "--cache-read-input-tokens",
+            "--output-tokens",
+        ] {
+            assert!(
+                !pi_ts.contains(bad_flag),
+                "pi extension must not emit nonexistent flag `{bad_flag}`"
+            );
+        }
 
         // Fix 5A: Anthropic token sum parser (`input + cache_creation + cache_read`) passes LedgerRecord::validate()!
         let claude_stdout = r#"{"type":"result","usage":{"input_tokens":120,"cache_creation_input_tokens":500,"cache_read_input_tokens":4000,"output_tokens":350}}"#;

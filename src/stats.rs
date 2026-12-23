@@ -293,13 +293,18 @@ pub fn nig_confidence_sequence_halfwidth(
         .sum();
 
     let (nu_eff, sig0) = match cal_sigma_df {
-        Some((cs, df))
-            if cs.is_finite()
-                && cs >= 0.0
-                && df > 0
-                && !(n >= 2 && (sse / (nf - 1.0)) > cs * cs) =>
-        {
-            (df as f64, cs)
+        Some((cs, df)) if cs.is_finite() && cs >= 0.0 && df > 0 => {
+            let sample_var = if n >= 2 { sse / (nf - 1.0) } else { 0.0 };
+            if n >= 2 && sample_var > 2.25 * cs * cs {
+                (0.0, 0.0)
+            } else {
+                let eff_cs = if n >= 2 {
+                    cs.max(sample_var.sqrt())
+                } else {
+                    cs
+                };
+                (df as f64, eff_cs)
+            }
         }
         _ => (0.0, 0.0),
     };
@@ -351,20 +356,28 @@ pub fn classify_evidence_va_sprt(
         })
         .sum();
     let cal = noise.map(|m| (m.stdev.max(m.robust_sigma), m.n.saturating_sub(1).max(1)));
-    let inflated = cal.is_some_and(|(cs, _)| n >= 2 && (sse / (nf - 1.0)) > cs * cs);
+    let sample_var = if n >= 2 { sse / (nf - 1.0) } else { 0.0 };
+    let inflated = cal.is_some_and(|(cs, _)| n >= 2 && sample_var > 2.25 * cs * cs);
     let (nu_eff, sig2_eff) = if let Some((cs, df)) = cal {
         if inflated {
             (0.0, 0.0)
         } else {
-            (df as f64, cs * cs)
+            let eff_cs = if n >= 2 {
+                cs.max(sample_var.sqrt())
+            } else {
+                cs
+            };
+            (df as f64, eff_cs * eff_cs)
         }
     } else {
         (0.0, 0.0)
     };
 
     let prior_ss = nu_eff * sig2_eff;
-    let ss0 = sse + nf * (mean - d0).powi(2);
-    let ss1 = sse + nf * (mean - d1).powi(2);
+    let d0_pos = (mean - d0).max(0.0);
+    let d1_neg = (d1 - mean).max(0.0);
+    let ss0 = sse + nf * d0_pos * d0_pos;
+    let ss1 = sse + nf * d1_neg * d1_neg;
     let dof = if nu_eff == 0.0 {
         (nf - 1.0).max(1.0)
     } else {
@@ -861,5 +874,41 @@ mod tests {
             classify_evidence_va_sprt(&[0.0, 0.0], false, 3.0, None, &cfg);
         assert!(llr_zero.unwrap().is_finite());
         assert!(zero_var_rej.is_confirmed_no_gain());
+    }
+
+    #[test]
+    fn va_sprt_one_sided_llr_is_monotone_and_tolerates_normal_sampling_jitter() {
+        let cfg = SequentialConfig::default();
+        // Matches `kv-d1-champ` calibration on examples/multi_world_noisy_ledger.jsonl.
+        let noise = calibrate_noise(&[-0.3, 0.2, -0.1, 0.2]).unwrap();
+
+        // `paged-arena-v2` ([4.6, 4.9, 4.4], mean=4.633, s^2=0.0633 vs cs^2=0.0600, 1.055x jitter)
+        // must promote with finite CI and high positive LLR.
+        let (paged_state, paged_llr) =
+            classify_evidence_va_sprt(&[4.6, 4.9, 4.4], false, 3.0, Some(&noise), &cfg);
+        assert!(
+            matches!(paged_state, EvidenceState::Gain { lower, upper, .. } if lower.is_finite() && upper.is_finite() && lower > 3.0),
+            "expected Gain with finite CI for paged-arena-v2, got {paged_state:?}"
+        );
+        let paged_llr = paged_llr.unwrap();
+        assert!(
+            paged_llr > 8.0,
+            "expected large positive LLR, got {paged_llr}"
+        );
+
+        // One-sided LLR must be strictly monotone across means below d0 and above d1.
+        let (_, llr_neg) = classify_evidence_va_sprt(&[-1.8, -1.5], false, 3.0, Some(&noise), &cfg);
+        let (_, llr_low) = classify_evidence_va_sprt(&[1.2, 0.9], false, 3.0, Some(&noise), &cfg);
+        let (_, llr_mid) =
+            classify_evidence_va_sprt(&[3.0, 2.9, 3.1], false, 3.0, Some(&noise), &cfg);
+        let (_, llr_hi) =
+            classify_evidence_va_sprt(&[7.1, 6.9, 7.4], false, 3.0, Some(&noise), &cfg);
+        assert!(
+            llr_neg.unwrap() < llr_low.unwrap()
+                && llr_low.unwrap() < llr_mid.unwrap()
+                && llr_mid.unwrap() < paged_llr
+                && paged_llr < llr_hi.unwrap(),
+            "LLR must be strictly monotone: neg={llr_neg:?} low={llr_low:?} mid={llr_mid:?} paged={paged_llr} hi={llr_hi:?}"
+        );
     }
 }

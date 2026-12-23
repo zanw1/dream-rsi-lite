@@ -24,12 +24,12 @@
    - 无噪声模型时取 `d0 = min(0.0, min_gain - 1e-6)`；备择假设锚点为 `d1 = min_gain`。
 2. **方差膨胀防线（Variance-Inflation Guard）**：
    - 噪声模型提供保守先验 `(cal_sigma = max(stdev, robust_sigma), cal_df = max(n_cal - 1, 1))`；
-   - 当样本数 `n >= 2` 且观测样本方差 `s^2 = SSE / (n - 1) > cal_sigma^2` 时，判定标定先验低估当前候选波动，立即丢弃先验（`nu_eff = 0, sig0 = 0`），完全回退至无偏经验方差。
-3. **剖面似然比（LLR）与 NIG 置信序列半宽**：
-   - 自由度 `dof = nu_eff + n`（先验丢弃时取 `max(n - 1, 1)`），`prior_ss = nu_eff * sig0^2`，`SS_j = SSE + n * (mean - d_j)^2`：
+   - 当样本数 `n >= 2` 且观测样本方差 `s^2 = SSE / (n - 1) > 2.25 * cal_sigma^2`（即超过 `1.5×` 标定标准差的真实方差膨胀）时，丢弃先验（`nu_eff = 0, sig0 = 0`）回退至无偏经验方差；未触发膨胀时取保守尺度 `eff_cs = max(cal_sigma, s)`，防止正常小样本波动误触发先验崩塌。
+3. **单边复合剖面似然比（LLR）与 NIG 置信序列半宽**：
+   - 针对复合单边假设 `H_0: μ <= d0` vs `H_1: μ >= d1`，使用单边截断距离 `d0_pos = max(mean - d0, 0)`、`d1_neg = max(d1 - mean, 0)`，`SS_0 = SSE + n * d0_pos^2`、`SS_1 = SSE + n * d1_neg^2`（在 `[d0, d1]` 内与点对点一致，并在 `(-∞, +∞)` 上严格单调递增），自由度 `dof = nu_eff + n`（先验丢弃时取 `max(n - 1, 1)`），`prior_ss = nu_eff * eff_cs^2`：
      `LLR = 0.5 * dof * ln((prior_ss + SS_0) / (prior_ss + SS_1))`。
    - NIG 置信序列（默认 `c = 1.2, alpha = 0.05`）：令 `r_n = 1 + n * c^2`，`q_n = (sqrt(r_n) / alpha)^(2 / (nu_eff + n))`，半宽：
-     `hw = sqrt(((nu_eff * sig0^2 + SSE) / n) * (q_n - 1) / (1 - q_n / r_n))`。
+     `hw = sqrt(((nu_eff * sig0^2 + SSE) / n) * (q_n - 1) / (1 - q_n / r_n))`；极小自由度下若 NIG 半宽发散，`triage` 回落至序贯 Student-t 有限区间用于展示，避免输出 `[-inf, inf]`。
 4. **合取晋升门限与决策**：
    - `B_hi = ln((1 - beta) / alpha)`，`B_lo = ln(beta / (1 - alpha))`（默认 `alpha = beta = 0.05`）。
    - `can_promote = (n >= min_promote_probes || has_intraprobe_crn_df)`，其中 `min_promote_probes = 2`，而单次评估若采用 `abba_interleaved` 且包含 `>= 4` 个 `case_deltas` 则获得探针内 CRN 自由度。
