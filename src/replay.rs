@@ -304,11 +304,16 @@ pub fn replay_all(records: &[LedgerRecord], config: &ReplayConfig) -> ReplayRepo
         .collect();
 
     let mut warnings = Vec::new();
-    if config.noise.is_none() {
-        warnings.push(
+    match config.noise.as_ref() {
+        None => warnings.push(
             "no noise model supplied: single measurements remain points and cannot confirm gain or no-gain"
                 .to_string(),
-        );
+        ),
+        Some(model) if model.confidence_tier == "low_confidence_proxy" => warnings.push(format!(
+            "using low-confidence proxy noise model (method={}); treat confirmation decisions as provisional",
+            model.calibration_method
+        )),
+        Some(_) => {}
     }
     if let Some(source_task) = config
         .noise

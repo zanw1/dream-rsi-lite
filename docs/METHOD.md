@@ -50,7 +50,7 @@
 `triage` 将候选映射为确定性动作，按以下优先级判定：
 
 1. `submitted == true` → `already_submitted`；
-2. `fail_class == "fixable"` 且未确认增益、且同家族已有正锚点或尚无数值样本 → `repair`（最多保留 1 个修复位）；
+2. `fail_class == "fixable"` 且未确认增益、**且当前均值低于 `min_gain`（或无数值）**、且同家族已有正锚点或尚无数值样本 → `repair`（最多保留 1 个修复位，并显式输出触发字段、均值与锚点 ID）；高增益 `fixable` 候选不进入 `repair`；
 3. 证据状态 `gain` → `promote`；
 4. 证据状态 `no_gain` → `reject`；
 5. 证据状态 `inconclusive`：若 `samples < planned_looks` → `confirm`，否则 → `park`（强制停测）；
@@ -61,9 +61,11 @@
 
 - `admit` 是运行前 gate：要求显式 `mechanism.signature`，校验父节点、同一 world、父轮次早于子轮次、ID 唯一和完整 `artifact_hash`。
 - 自动拒绝只依据确定性身份：同 world 相同 artifact hash；或 `new/unknown/combination` 与既有显式机制签名完全相同。
+- 既有 `legacy_name` 非显式签名（或非占位名规范化 `name`）精确碰撞默认返回 `review`（退出码 `3`），在 `--strict-near` 下返回 `reject`（退出码 `2`），防止旧账 `explicit=0` 时硬门形同虚设。
+- 词法分词 `tokens()` 保留完整小写词、按驼峰/数字边界拆分子词，并对连续 CJK 字符生成相邻 2-gram（单字保留原字符）。
+- 相似度采用多通道最大值：`mechanism_jaccard`、`description_overlap`（描述/算子 Dice，需 ≥3 个共有词）、`identifier_rename`（驼峰子词混合分与 ≥5 字符非占位前缀/子串包含）；默认 `near_threshold = 0.65`。无论 `allow / review / reject`，决策均返回 `top_matches`（最多 3 条）；`artifact_hash_missing` 归入 `info`（可用 `--quiet` 抑制）。
+- `dedup` 将仅由非显式占位名（如 `candN`、`benchN`、`grade-local`、`NO-GO`）组成的重复组标记为 `generic_placeholder = true` 并单独列示。
 - `repair/refine` 可以用相同机制签名，但必须有父节点；新签名或代码改动仍是推荐做法。
-- 词法分词 `tokens()` 保留英文/数字词切分，并对连续 CJK 字符生成相邻 2-gram（单字保留原字符），解决无空格中文机制描述 Jaccard 恒为 0 的问题。
-- token Jaccard 只产生 `review`，不自动拒绝；`--strict-near` 必须经过本地 hard-negative 回归并有明确误杀预算后才能启用。
 - `import` 与 `append` 写入 `seq / prev_hash / record_hash`。hash 是该记录在 `record_hash=null` 时的确定性 JSON SHA-256，并包含上一条 hash。
 
 ## 四区有界状态包（`brief`）
@@ -73,7 +75,8 @@
 1. 概览指标（worlds、candidates、missing deltas、duplicate rate、parked、retired 总数与隐藏数、best observed 及 `[rejected]` 标记）；
 2. `Noise-Band Confirmation & Repair Queue`（来自 `triage` 的 `confirm` / `repair` 项，上限 5 条）；
 3. `Active & Recoverable Families`（使用 `noise` 模型与序贯检验分类，含核心算子摘要）；
-4. `Retired / Saturated Mechanism Index`（受 `--max-retired` 控制，列出失败类、尝试数、最佳增益与示例 ID，避免完全隐藏高分被拒记录）。
+4. `Retired / Saturated Mechanism Index`（受 `--max-retired` 控制表格行数，并在表格下方附 `--max-retired-signatures` 上限的紧凑全量封口签名列表，避免长列表被隐藏后重复踩坑）；
+5. `best_observed` 标明样本数、证据状态、`[rejected]` 标记以及相对最新轮次的滞后轮数。
 
 ## 参数化离线寻优与下轮规划（`dream`）
 
@@ -83,7 +86,8 @@
 - 若存在测试 world（`chronological_holdout`），仅在训练集上按提交守门和得分选优，再于测试集无偏汇报 `test_score` 与 `vs_fixed`；
 - 若每 task 仅 1 个 world，降级为 `in_sample_only` 并显式警告；
 - 对入选策略运行 world 内标签置换负控制（`p = (1 + #{null >= real}) / (valid + 1)`），未达 `alpha=0.05` 时强制告警；
-- `plan_next_round_for_task` 输出 prefix-safe 下轮建议（`exploit / narrow / rest / widen`、新探针上限、确认数、修复位、beta 与近期重复率）。
+- `plan_next_round_for_task` 输出 prefix-safe 下轮建议（`exploit / narrow / rest / widen`、新探针上限、确认数、修复位、beta 构成与近期重复率）；仅当 `chronological_holdout` 且 `p <= 0.05` 时标为 `validated`，否则标为 `advisory_only`（`[ADVISORY / 仅供参考]`）并在与 `--protocol-widen-min` 冲突时输出 `protocol_diff`。
+- 当缺少配对复测时，可通过 `calibrate --fallback-repeated-probes` 或 `--fallback-task-band --task <id>` 生成低置信代理噪声模型，所有下游输出均携带 `low_confidence_proxy` 告警。
 
 ## 成本口径
 

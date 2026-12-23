@@ -2,8 +2,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::model::{
-    stable_id, EvaluationRecord, LedgerRecord, MechanismProvenance, MechanismRecord,
-    CURRENT_SCHEMA_VERSION,
+    is_generic_placeholder_name, stable_id, EvaluationRecord, LedgerRecord, MechanismProvenance,
+    MechanismRecord, CURRENT_SCHEMA_VERSION,
 };
 
 /// Convert one legacy flat attempt row into a canonical v2 record.
@@ -40,6 +40,9 @@ pub fn convert_legacy_line(value: &Value, row_index: u32, line_no: usize) -> Res
         .to_string();
 
     let mut notes = vec!["migrated_from_legacy_flat_ledger".to_string()];
+    if is_generic_placeholder_name(probe) {
+        notes.push("generic_placeholder_probe_name".to_string());
+    }
     let mut delta = None;
     match object.get("gain_pct") {
         Some(Value::Number(number)) => {

@@ -16,6 +16,7 @@ pub struct DreamConfig {
     pub seed: u64,
     pub fallback_width: usize,
     pub hard_max_width: usize,
+    pub protocol_widen_min: usize,
 }
 
 impl Default for DreamConfig {
@@ -26,6 +27,7 @@ impl Default for DreamConfig {
             seed: 42,
             fallback_width: 5,
             hard_max_width: 8,
+            protocol_widen_min: 5,
         }
     }
 }
@@ -47,6 +49,7 @@ pub struct DreamCandidateResult {
 pub struct NextRoundPlan {
     pub task_id: String,
     pub mode: String,
+    pub confidence_tier: String,
     pub recommended_new_probes: usize,
     pub recommended_confirmations: usize,
     pub recommended_repair_slots: usize,
@@ -54,6 +57,7 @@ pub struct NextRoundPlan {
     pub plateau_rounds: usize,
     pub pending_confirmations: usize,
     pub recent_duplicate_rate: f64,
+    pub protocol_diff: Option<String>,
     pub reason: String,
 }
 
@@ -151,11 +155,16 @@ pub fn run_dream(
     let digest = ledger_digest(&filtered).unwrap_or_default();
     let mut warnings = Vec::new();
     let has_noise = replay.noise.is_some();
-    if !has_noise {
-        warnings.push(
+    match replay.noise.as_ref() {
+        None => warnings.push(
             "no noise model supplied: dreaming runs without confirmation probes or confirmed-gain gating"
                 .to_string(),
-        );
+        ),
+        Some(model) if model.confidence_tier == "low_confidence_proxy" => warnings.push(format!(
+            "using low-confidence proxy noise model (method={}); treat confirmation decisions as provisional",
+            model.calibration_method
+        )),
+        Some(_) => {}
     }
 
     let (train, test, train_worlds, test_worlds, split_warnings) =
@@ -245,6 +254,7 @@ pub fn run_dream(
         .unwrap_or_else(fixed_baseline_policy);
 
     // Within-world label permutation negative control for the selected policy.
+    let mut selected_p_value = None;
     if let Some(best_index) = selected_idx {
         let perms = config.permutations.max(1);
         let p_value = selected_permutation_pvalue(
@@ -256,6 +266,7 @@ pub fn run_dream(
             perms,
             config.seed,
         );
+        selected_p_value = p_value;
         candidates[best_index].p_value = p_value;
         if let Some(p) = p_value {
             if p > 0.05 {
@@ -265,6 +276,8 @@ pub fn run_dream(
             }
         }
     }
+    let plan_is_validated =
+        validation_mode == "chronological_holdout" && selected_p_value.is_some_and(|p| p <= 0.05);
 
     // Sort output table by train_score descending for readability (keep track of
     // selected_policy separately so callers always know which won).
@@ -290,7 +303,7 @@ pub fn run_dream(
     let next_round_plans = tasks
         .into_iter()
         .map(|task_id| {
-            plan_next_round_for_task(
+            let mut plan = plan_next_round_for_task(
                 &filtered,
                 task_id,
                 &selected_policy,
@@ -298,7 +311,12 @@ pub fn run_dream(
                 replay.max_confirmations_per_candidate,
                 replay.noise.as_ref(),
                 config,
-            )
+            );
+            if plan_is_validated {
+                plan.confidence_tier = "validated".to_string();
+                plan.protocol_diff = None;
+            }
+            plan
         })
         .collect();
 
@@ -434,7 +452,7 @@ pub fn plan_next_round_for_task(
 
     let hard_max = config.hard_max_width.max(1);
     let fallback = config.fallback_width.max(1).min(hard_max);
-    let (mode, recommended_new_probes, mut recommended_beta, mode_note) = if policy
+    let (mode, recommended_new_probes, base_beta, mode_note) = if policy
         .plateau_rest_after
         .is_some_and(|rest_at| plateau_rounds == rest_at)
     {
@@ -473,27 +491,45 @@ pub fn plan_next_round_for_task(
         )
     };
 
+    let mut recommended_beta = base_beta;
+    let mut dup_adj = 0.0_f64;
     if recent_duplicate_rate >= 0.4 && mode != "rest" {
-        recommended_beta = (recommended_beta - 0.1_f64).max(0.0);
+        dup_adj = -0.1_f64;
+        recommended_beta = (recommended_beta + dup_adj).max(0.0);
     } else if plateau_rounds >= 2 && mode == "widen" {
-        recommended_beta = (recommended_beta + 0.1_f64).min(1.0);
+        dup_adj = 0.1_f64;
+        recommended_beta = (recommended_beta + dup_adj).min(1.0);
     }
+
+    let protocol_diff = if mode == "narrow"
+        && (plateau_rounds >= 4 || recommended_new_probes < config.protocol_widen_min)
+    {
+        Some(format!(
+            "advisory mode=narrow (new_probes={recommended_new_probes}) differs from default post-stop widen rule (>= {} probes); keep current protocol when statistical evidence is weak",
+            config.protocol_widen_min
+        ))
+    } else {
+        None
+    };
 
     let recommended_confirmations = pending_confirmations.min(2);
     let recommended_repair_slots = usize::from(repairable > 0);
-    let evidence_basis = if noise.is_some() {
-        "confirmed_gain"
-    } else {
-        "point_mean>=min_gain (uncalibrated)"
+    let evidence_basis = match noise {
+        None => "point_mean>=min_gain (uncalibrated)",
+        Some(model) if model.confidence_tier == "low_confidence_proxy" => {
+            "confirmed_gain (low_confidence_proxy)"
+        }
+        Some(_) => "confirmed_gain",
     };
     let reason = format!(
-        "{mode_note}; basis={evidence_basis}; pending_confirm={pending_confirmations}; repairable={repairable}; recent_dup_rate={:.1}%",
+        "{mode_note}; beta={recommended_beta:.2} ({mode} base {base_beta:.2}, adj={dup_adj:+.2}); basis={evidence_basis}; pending_confirm={pending_confirmations}; repairable={repairable}; recent_dup_rate={:.1}%",
         recent_duplicate_rate * 100.0
     );
 
     NextRoundPlan {
         task_id: task_id.to_string(),
         mode: mode.to_string(),
+        confidence_tier: "advisory_only".to_string(),
         recommended_new_probes,
         recommended_confirmations,
         recommended_repair_slots,
@@ -501,6 +537,7 @@ pub fn plan_next_round_for_task(
         plateau_rounds,
         pending_confirmations,
         recent_duplicate_rate,
+        protocol_diff,
         reason,
     }
 }

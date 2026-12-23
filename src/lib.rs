@@ -2,6 +2,7 @@
 //! single-task exploration histories.
 
 pub mod audit;
+pub mod backfill;
 pub mod backtest;
 pub mod brief;
 pub mod chain;

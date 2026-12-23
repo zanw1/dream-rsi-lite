@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::chain::{verify_chain, ChainStatus};
 use crate::model::{validate_parent_links, LedgerRecord, MechanismProvenance};
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskFreshness {
+    pub task_id: String,
+    pub candidates: usize,
+    pub min_round: u32,
+    pub max_round: u32,
+    pub known_deltas: usize,
+    pub submitted_candidates: usize,
+    pub lag_behind_expected: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AuditReport {
     pub chain_status: ChainStatus,
@@ -28,11 +39,22 @@ pub struct AuditReport {
     pub rejected_with_positive_gain: usize,
     pub positive_gain_candidates: usize,
     pub invalid_parent_links: usize,
+    pub task_freshness: Vec<TaskFreshness>,
     pub warnings: Vec<String>,
 }
 
 /// Produce a migration-quality audit using only facts present in the ledger.
 pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
+    audit_with_expected_round(records, min_gain, None)
+}
+
+/// Produce an audit report with optional freshness checks against an expected
+/// latest round number.
+pub fn audit_with_expected_round(
+    records: &[LedgerRecord],
+    min_gain: f64,
+    expected_latest_round: Option<u32>,
+) -> AuditReport {
     let chain = verify_chain(records);
     let tasks: BTreeSet<&str> = records
         .iter()
@@ -46,6 +68,7 @@ pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
     let mut rounds_by_world: BTreeMap<(&str, &str), BTreeSet<u32>> = BTreeMap::new();
     let mut names: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut signatures: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut per_task: BTreeMap<String, (usize, u32, u32, usize, usize)> = BTreeMap::new();
     let mut known_deltas = 0;
     let mut missing_deltas = 0;
     let mut evaluations = 0;
@@ -90,6 +113,16 @@ pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
         if record.mechanism.provenance == MechanismProvenance::Explicit {
             explicit_mechanisms += 1;
         }
+
+        let entry =
+            per_task
+                .entry(record.task_id.clone())
+                .or_insert((0, record.round, record.round, 0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.min(record.round);
+        entry.2 = entry.2.max(record.round);
+        entry.3 += usize::from(!deltas.is_empty());
+        entry.4 += usize::from(record.submitted);
     }
 
     let recorded_rounds = rounds_by_world.values().map(BTreeSet::len).sum::<usize>();
@@ -106,6 +139,10 @@ pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
     let exact_signature_duplicates = signatures.values().filter(|count| **count > 1).sum();
     let invalid_parent_links = validate_parent_links(records).is_err() as usize;
     let submitted_candidates = records.iter().filter(|record| record.submitted).count();
+    let global_max_round = per_task
+        .values()
+        .map(|(_, _, max_round, _, _)| *max_round)
+        .max();
 
     let mut warnings = Vec::new();
     if missing_deltas > 0 {
@@ -145,6 +182,35 @@ pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
         ));
     }
 
+    let mut task_freshness = Vec::with_capacity(per_task.len());
+    for (task_id, (count, min_round, max_round, task_known, task_submitted)) in per_task {
+        let lag = expected_latest_round.map(|target| target.saturating_sub(max_round));
+        if let Some(target) = expected_latest_round {
+            if max_round < target {
+                let behind = target - max_round;
+                warnings.push(format!(
+                    "task `{task_id}` latest round is {max_round} (< expected {target}): {behind} round(s) missing from ledger"
+                ));
+            }
+        } else if let Some(global_max) = global_max_round {
+            if global_max > max_round && global_max - max_round >= 3 {
+                warnings.push(format!(
+                    "task `{task_id}` stops at round {max_round}, {} round(s) behind ledger max round {global_max}",
+                    global_max - max_round
+                ));
+            }
+        }
+        task_freshness.push(TaskFreshness {
+            task_id,
+            candidates: count,
+            min_round,
+            max_round,
+            known_deltas: task_known,
+            submitted_candidates: task_submitted,
+            lag_behind_expected: lag,
+        });
+    }
+
     AuditReport {
         chain_status: chain.status,
         chain_tip: chain.tip.clone(),
@@ -167,6 +233,7 @@ pub fn audit(records: &[LedgerRecord], min_gain: f64) -> AuditReport {
         rejected_with_positive_gain,
         positive_gain_candidates,
         invalid_parent_links,
+        task_freshness,
         warnings,
     }
 }

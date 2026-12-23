@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{tokens, LedgerRecord, MechanismProvenance};
+use crate::model::{is_generic_placeholder_name, tokens, LedgerRecord, MechanismProvenance};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DedupReport {
@@ -14,6 +14,7 @@ pub struct DedupReport {
 pub struct ExactDuplicateGroup {
     pub task_id: String,
     pub signature: String,
+    pub generic_placeholder: bool,
     pub members: Vec<MemberSummary>,
 }
 
@@ -121,13 +122,25 @@ pub fn analyze_dedup(records: &[LedgerRecord], threshold: f64) -> DedupReport {
     let mut exact_groups = Vec::new();
     for ((task_id, signature), members) in exact {
         if members.len() > 1 {
+            let generic_placeholder = members.iter().all(|member| {
+                member.provenance != MechanismProvenance::Explicit
+                    && is_generic_placeholder_name(&member.name)
+            });
             exact_groups.push(ExactDuplicateGroup {
                 task_id,
                 signature,
+                generic_placeholder,
                 members,
             });
         }
     }
+    exact_groups.sort_by(|left, right| {
+        left.generic_placeholder
+            .cmp(&right.generic_placeholder)
+            .then_with(|| right.members.len().cmp(&left.members.len()))
+            .then_with(|| left.task_id.cmp(&right.task_id))
+            .then_with(|| left.signature.cmp(&right.signature))
+    });
 
     // Inverted index avoids comparing every record when histories grow.
     let mut token_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();

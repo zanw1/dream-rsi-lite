@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{stable_id, tokens, LedgerRecord, MechanismProvenance, MechanismRecord, Origin};
+use crate::model::{
+    deserialize_null_default, identifier_tokens, is_generic_placeholder_name, normalize_text,
+    stable_id, tokens, LedgerRecord, MechanismProvenance, MechanismRecord, Origin,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CandidateIntake {
@@ -13,16 +16,16 @@ pub struct CandidateIntake {
     pub round: u32,
     #[serde(default)]
     pub day_index: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ordinal: u32,
     pub name: String,
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(default)]
     pub route_family_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub origin: Origin,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mechanism: MechanismRecord,
     #[serde(default)]
     pub artifact_hash: Option<String>,
@@ -39,7 +42,7 @@ pub struct AdmissionPolicy {
 impl Default for AdmissionPolicy {
     fn default() -> Self {
         Self {
-            near_threshold: 0.85,
+            near_threshold: 0.65,
             strict_near: false,
         }
     }
@@ -62,9 +65,12 @@ pub struct AdmissionDecision {
     pub normalized_signature: Option<String>,
     pub exact_artifact_matches: Vec<String>,
     pub exact_signature_matches: Vec<String>,
+    pub legacy_signature_matches: Vec<String>,
     pub near_matches: Vec<NearMatch>,
+    pub top_matches: Vec<NearMatch>,
     pub reasons: Vec<String>,
     pub warnings: Vec<String>,
+    pub info: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -73,6 +79,10 @@ pub struct NearMatch {
     pub name: String,
     pub similarity: f64,
     pub same_world: bool,
+    pub channel: String,
+    pub rejected: bool,
+    pub fail_class: String,
+    pub matched_signature: Option<String>,
 }
 
 /// Apply the pre-execution hard gate against the existing append-only history.
@@ -99,9 +109,12 @@ pub fn decide_admission(
     });
     let mut reasons = Vec::new();
     let mut warnings = Vec::new();
+    let mut info = Vec::new();
     let mut exact_artifact_matches = Vec::new();
     let mut exact_signature_matches = Vec::new();
+    let mut legacy_signature_matches = Vec::new();
     let mut near_matches = Vec::new();
+    let mut all_scored = Vec::new();
 
     if records
         .iter()
@@ -112,16 +125,19 @@ pub fn decide_admission(
     let Some(signature_value) = signature.clone() else {
         reasons.push("missing_explicit_mechanism_signature".to_string());
         return AdmissionDecision {
-            gate_version: "mechanism-gate-v1".to_string(),
+            gate_version: "mechanism-gate-v2".to_string(),
             policy: policy.clone(),
             status: AdmissionStatus::Reject,
             candidate_id,
             normalized_signature: None,
             exact_artifact_matches,
             exact_signature_matches,
+            legacy_signature_matches,
             near_matches,
+            top_matches: Vec::new(),
             reasons,
             warnings,
+            info,
         };
     };
 
@@ -145,29 +161,20 @@ pub fn decide_admission(
         reasons.push("repair_or_refine_requires_parent".to_string());
     }
 
-    let candidate_tokens = mechanism_tokens(
-        &candidate.name,
-        candidate
-            .mechanism
-            .signature
-            .as_deref()
-            .unwrap_or(candidate.name.as_str()),
-        &candidate.mechanism,
+    let is_new_origin = matches!(
+        candidate.origin,
+        Origin::New | Origin::Combination | Origin::Unknown
     );
-    let candidate_core = mechanism_core_tokens(
-        candidate
-            .mechanism
-            .signature
-            .as_deref()
-            .unwrap_or(candidate.name.as_str()),
-        &candidate.mechanism,
-    );
+    let candidate_norm_name = normalize_text(&candidate.name);
+    let threshold = policy.near_threshold.clamp(0.0, 1.0);
+
     for record in records
         .iter()
         .filter(|record| record.task_id == candidate.task_id)
     {
         let same_world = record.world_id == candidate.world_id;
         let record_signature = record.mechanism.normalized_signature(&record.name);
+        let record_norm_name = normalize_text(&record.name);
         if candidate.artifact_hash.is_some() && candidate.artifact_hash == record.artifact_hash {
             if same_world {
                 exact_artifact_matches.push(record.candidate_id.clone());
@@ -178,67 +185,87 @@ pub fn decide_admission(
                 ));
             }
         }
-        if record.mechanism.provenance == MechanismProvenance::Explicit
-            && record_signature.as_deref() == Some(signature_value.as_str())
-        {
-            exact_signature_matches.push(record.candidate_id.clone());
-        } else if record_signature.as_deref() == Some(signature_value.as_str()) {
-            warnings.push(format!(
-                "legacy_name_matches_signature:{}",
-                record.candidate_id
-            ));
-        }
 
-        if record_signature.is_none() {
+        let explicit_exact = record.mechanism.provenance == MechanismProvenance::Explicit
+            && record_signature.as_deref() == Some(signature_value.as_str());
+        let legacy_exact = !explicit_exact
+            && (record_signature.as_deref() == Some(signature_value.as_str())
+                || (candidate_norm_name.is_some()
+                    && candidate_norm_name == record_norm_name
+                    && candidate_norm_name
+                        .as_deref()
+                        .is_some_and(|n| !is_generic_placeholder_name(n))));
+
+        if explicit_exact {
+            exact_signature_matches.push(record.candidate_id.clone());
+        } else if legacy_exact {
+            legacy_signature_matches.push(record.candidate_id.clone());
+            all_scored.push(NearMatch {
+                candidate_id: record.candidate_id.clone(),
+                name: record.name.clone(),
+                similarity: 1.0,
+                same_world,
+                channel: "exact_legacy".to_string(),
+                rejected: record.rejected,
+                fail_class: record.fail_class.clone(),
+                matched_signature: record_signature.clone(),
+            });
             continue;
         }
-        let record_tokens = mechanism_tokens(
-            &record.name,
-            record
-                .mechanism
-                .signature
-                .as_deref()
-                .unwrap_or(record.name.as_str()),
-            &record.mechanism,
-        );
-        let record_core = mechanism_core_tokens(
-            record
-                .mechanism
-                .signature
-                .as_deref()
-                .unwrap_or(record.name.as_str()),
-            &record.mechanism,
-        );
-        let similarity =
-            jaccard(&candidate_tokens, &record_tokens).max(jaccard(&candidate_core, &record_core));
+
+        if record_signature.is_none() && record_norm_name.is_none() {
+            continue;
+        }
         let intentional_variant = matches!(candidate.origin, Origin::Repair | Origin::Refine)
             && candidate.parent_id.as_deref() == Some(record.candidate_id.as_str());
-        if similarity >= policy.near_threshold.clamp(0.0, 1.0)
-            && record_signature.as_deref() != Some(signature_value.as_str())
-            && !intentional_variant
-        {
-            near_matches.push(NearMatch {
+        if intentional_variant {
+            continue;
+        }
+
+        let (similarity, channel) = compute_pair_similarity(candidate, record);
+        if similarity > 0.0 {
+            let entry = NearMatch {
                 candidate_id: record.candidate_id.clone(),
                 name: record.name.clone(),
                 similarity,
                 same_world,
-            });
+                channel: channel.to_string(),
+                rejected: record.rejected,
+                fail_class: record.fail_class.clone(),
+                matched_signature: record_signature.clone(),
+            };
+            all_scored.push(entry.clone());
+            if similarity >= threshold && !explicit_exact {
+                near_matches.push(entry);
+            }
         }
     }
-    near_matches.sort_by(|left, right| right.similarity.total_cmp(&left.similarity));
+
+    all_scored.sort_by(|left, right| {
+        right
+            .similarity
+            .total_cmp(&left.similarity)
+            .then_with(|| right.same_world.cmp(&left.same_world))
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
+    let top_matches: Vec<NearMatch> = all_scored.into_iter().take(3).collect();
+
+    near_matches.sort_by(|left, right| {
+        right
+            .similarity
+            .total_cmp(&left.similarity)
+            .then_with(|| right.same_world.cmp(&left.same_world))
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
     near_matches.truncate(20);
     exact_signature_matches.sort();
+    legacy_signature_matches.sort();
     exact_artifact_matches.sort();
 
     if !exact_artifact_matches.is_empty() {
         reasons.push("exact_artifact_duplicate_in_same_world".to_string());
     }
-    if !exact_signature_matches.is_empty()
-        && matches!(
-            candidate.origin,
-            Origin::New | Origin::Combination | Origin::Unknown
-        )
-    {
+    if !exact_signature_matches.is_empty() && is_new_origin {
         let same_world = records.iter().any(|record| {
             record.world_id == candidate.world_id
                 && exact_signature_matches.contains(&record.candidate_id)
@@ -249,8 +276,16 @@ pub fn decide_admission(
             warnings.push("same_mechanism_signature_seen_in_other_world".to_string());
         }
     }
+    if !legacy_signature_matches.is_empty() && is_new_origin {
+        let first = &legacy_signature_matches[0];
+        if policy.strict_near {
+            reasons.push(format!("legacy_signature_duplicate:{first}"));
+        } else {
+            warnings.push(format!("legacy_signature_match_review_required:{first}"));
+        }
+    }
     if candidate.artifact_hash.is_none() {
-        warnings.push("artifact_hash_missing".to_string());
+        info.push("artifact_hash_missing (normal at planning stage)".to_string());
     }
 
     let nearest = near_matches
@@ -260,36 +295,144 @@ pub fn decide_admission(
     if let Some(entry) = nearest {
         if policy.strict_near {
             reasons.push(format!(
-                "near_duplicate:{:.3}:{}",
-                entry.similarity, entry.candidate_id
+                "near_duplicate:{:.3}:{}:{}",
+                entry.similarity, entry.channel, entry.candidate_id
             ));
         } else {
             warnings.push(format!(
-                "near_duplicate_review_required:{:.3}:{}",
-                entry.similarity, entry.candidate_id
+                "near_duplicate_review_required:{:.3}:{}:{}",
+                entry.similarity, entry.channel, entry.candidate_id
             ));
         }
     }
 
+    let needs_legacy_review = !legacy_signature_matches.is_empty() && is_new_origin;
     let status = if !reasons.is_empty() {
         AdmissionStatus::Reject
-    } else if !near_matches.is_empty() {
+    } else if !near_matches.is_empty() || needs_legacy_review {
         AdmissionStatus::Review
     } else {
         AdmissionStatus::Allow
     };
     AdmissionDecision {
-        gate_version: "mechanism-gate-v1".to_string(),
+        gate_version: "mechanism-gate-v2".to_string(),
         policy: policy.clone(),
         status,
         candidate_id,
         normalized_signature: signature,
         exact_artifact_matches,
         exact_signature_matches,
+        legacy_signature_matches,
         near_matches,
+        top_matches,
         reasons,
         warnings,
+        info,
     }
+}
+
+/// Compute multi-channel similarity across mechanism tokens, description Dice
+/// overlap, and camelCase/prefix identifier rename heuristics.
+fn compute_pair_similarity(
+    candidate: &CandidateIntake,
+    record: &LedgerRecord,
+) -> (f64, &'static str) {
+    let cand_sig = candidate
+        .mechanism
+        .signature
+        .as_deref()
+        .unwrap_or(candidate.name.as_str());
+    let rec_sig = record
+        .mechanism
+        .signature
+        .as_deref()
+        .unwrap_or(record.name.as_str());
+
+    let cand_tokens = mechanism_tokens(&candidate.name, cand_sig, &candidate.mechanism);
+    let rec_tokens = mechanism_tokens(&record.name, rec_sig, &record.mechanism);
+    let cand_core = mechanism_core_tokens(cand_sig, &candidate.mechanism);
+    let rec_core = mechanism_core_tokens(rec_sig, &record.mechanism);
+
+    let mut best_score = jaccard(&cand_tokens, &rec_tokens).max(jaccard(&cand_core, &rec_core));
+    let mut best_channel = "mechanism_jaccard";
+
+    // Channel B: description + operator Dice overlap (requires >= 3 shared tokens).
+    let cand_desc = description_tokens(&candidate.mechanism);
+    let rec_desc = description_tokens(&record.mechanism);
+    if !cand_desc.is_empty() && !rec_desc.is_empty() {
+        let overlap = cand_desc.intersection(&rec_desc).count();
+        if overlap >= 3 {
+            let dice = (2.0 * overlap as f64) / (cand_desc.len() + rec_desc.len()) as f64;
+            if dice > best_score {
+                best_score = dice;
+                best_channel = "description_overlap";
+            }
+        }
+    }
+
+    // Channel C: identifier rename / camelCase sub-token & prefix containment.
+    let cand_id_tokens = id_tokens_pair(&candidate.name, cand_sig);
+    let rec_id_tokens = id_tokens_pair(&record.name, rec_sig);
+    if !cand_id_tokens.is_empty() && !rec_id_tokens.is_empty() {
+        let inter = cand_id_tokens.intersection(&rec_id_tokens).count();
+        if inter >= 2 {
+            let jac = jaccard(&cand_id_tokens, &rec_id_tokens);
+            let cont = inter as f64 / cand_id_tokens.len().min(rec_id_tokens.len()) as f64;
+            let rename_score = 0.5 * jac + 0.5 * cont;
+            if rename_score > best_score {
+                best_score = rename_score;
+                best_channel = "identifier_rename";
+            }
+        }
+    }
+
+    let cand_norms = [normalize_text(&candidate.name), normalize_text(cand_sig)];
+    let rec_norms = [normalize_text(&record.name), normalize_text(rec_sig)];
+    for c_opt in cand_norms.iter().flatten() {
+        for r_opt in rec_norms.iter().flatten() {
+            let (short, long) = if c_opt.len() <= r_opt.len() {
+                (c_opt.as_str(), r_opt.as_str())
+            } else {
+                (r_opt.as_str(), c_opt.as_str())
+            };
+            if short.len() >= 5
+                && !is_generic_placeholder_name(short)
+                && !is_generic_placeholder_name(long)
+                && long.contains(short)
+            {
+                let ratio = short.len() as f64 / long.len() as f64;
+                let score = 0.55 + 0.45 * ratio;
+                if score > best_score {
+                    best_score = score;
+                    best_channel = "identifier_rename";
+                }
+            }
+        }
+    }
+
+    (best_score, best_channel)
+}
+
+fn id_tokens_pair(name: &str, signature: &str) -> BTreeSet<String> {
+    let mut set = identifier_tokens(name);
+    set.extend(identifier_tokens(signature));
+    set
+}
+
+fn description_tokens(mechanism: &MechanismRecord) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for field in [
+        mechanism.description.as_deref(),
+        mechanism.core_operator.as_deref(),
+        mechanism.causal_chain.as_deref(),
+        mechanism.intervention_point.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        set.extend(tokens(field));
+    }
+    set
 }
 
 fn mechanism_tokens(name: &str, signature: &str, mechanism: &MechanismRecord) -> BTreeSet<String> {
@@ -445,5 +588,67 @@ mod tests {
         );
         assert_eq!(decision.status, AdmissionStatus::Review, "{decision:?}");
         assert!(!decision.near_matches.is_empty());
+    }
+
+    #[test]
+    fn legacy_exact_signature_triggers_review_and_rejects_under_strict_near() {
+        let mut existing = current_test_record("old-leg", "holdout77");
+        existing.mechanism.signature = Some("holdout77".to_string());
+        existing.mechanism.provenance = MechanismProvenance::LegacyName;
+
+        let candidate = intake("holdout77", Origin::New);
+        let review = decide_admission(
+            std::slice::from_ref(&existing),
+            &candidate,
+            &AdmissionPolicy::default(),
+        );
+        assert_eq!(review.status, AdmissionStatus::Review, "{review:?}");
+        assert_eq!(review.legacy_signature_matches, vec!["old-leg".to_string()]);
+        assert_eq!(review.top_matches[0].channel, "exact_legacy");
+
+        let strict = decide_admission(
+            &[existing],
+            &candidate,
+            &AdmissionPolicy {
+                near_threshold: 0.65,
+                strict_near: true,
+            },
+        );
+        assert_eq!(strict.status, AdmissionStatus::Reject, "{strict:?}");
+    }
+
+    #[test]
+    fn renamed_retired_route_seenba_to_seenbacache_triggers_review() {
+        let mut existing = current_test_record("old-seen", "seenBA");
+        existing.rejected = true;
+        existing.mechanism.signature = Some("seenBA".to_string());
+        existing.mechanism.provenance = MechanismProvenance::LegacyName;
+
+        let mut candidate = intake("seenBACache", Origin::New);
+        candidate.mechanism.signature = Some("seenBACache".to_string());
+        candidate.mechanism.description = Some("cache seen BA states".to_string());
+        let decision = decide_admission(&[existing], &candidate, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Review, "{decision:?}");
+        assert_eq!(decision.near_matches[0].channel, "identifier_rename");
+        assert!(decision.near_matches[0].rejected);
+    }
+
+    #[test]
+    fn allow_decision_exposes_top_matches_and_moves_missing_hash_to_info() {
+        let mut existing = current_test_record("old-x", "radix-prefix");
+        existing.mechanism.signature = Some("radix-prefix-sharing".to_string());
+        existing.mechanism.description = Some("share prompt prefixes with radix tree".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+
+        let mut candidate = intake("dma-overlap", Origin::New);
+        candidate.mechanism.signature = Some("async-dma-overlap".to_string());
+        candidate.mechanism.description = Some("overlap host transfer with compute".to_string());
+        let decision = decide_admission(&[existing], &candidate, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Allow, "{decision:?}");
+        assert!(decision.warnings.is_empty(), "{decision:?}");
+        assert!(decision
+            .info
+            .iter()
+            .any(|msg| msg.contains("artifact_hash_missing")));
     }
 }

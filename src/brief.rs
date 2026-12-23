@@ -33,6 +33,7 @@ pub struct TaskBrief {
     pub confirm_queue: Vec<ConfirmQueueItem>,
     pub active_families: Vec<FamilyBrief>,
     pub retired_index: Vec<RetiredFamilyBrief>,
+    pub retired_signatures_compact: Vec<String>,
     pub exact_duplicate_groups: usize,
 }
 
@@ -41,6 +42,7 @@ pub struct CandidateBrief {
     pub candidate_id: String,
     pub name: String,
     pub round: u32,
+    pub rounds_behind_latest: u32,
     pub samples: usize,
     pub mean_delta: f64,
     pub evidence: EvidenceState,
@@ -84,17 +86,30 @@ pub struct RetiredFamilyBrief {
     pub example_candidate_id: String,
 }
 
+/// Configuration controlling bounded projection sizes and evidence thresholds.
+#[derive(Clone, Debug)]
+pub struct BriefOptions<'a> {
+    pub task_filter: Option<&'a str>,
+    pub max_families: usize,
+    pub max_retired: usize,
+    pub max_retired_signatures: usize,
+    pub min_gain: f64,
+    pub max_confirmations: usize,
+    pub noise: Option<&'a NoiseModel>,
+}
+
 /// Build a bounded, factual, noise-aware state packet without prescriptive
 /// semantic guidance so exploration diversity is preserved.
-pub fn build_brief(
-    records: &[LedgerRecord],
-    task_filter: Option<&str>,
-    max_families: usize,
-    max_retired: usize,
-    min_gain: f64,
-    max_confirmations: usize,
-    noise: Option<&NoiseModel>,
-) -> Brief {
+pub fn build_brief(records: &[LedgerRecord], options: &BriefOptions<'_>) -> Brief {
+    let BriefOptions {
+        task_filter,
+        max_families,
+        max_retired,
+        max_retired_signatures,
+        min_gain,
+        max_confirmations,
+        noise,
+    } = *options;
     let planned_looks = max_confirmations.saturating_add(1).max(1);
     let dedup = analyze_dedup(records, 0.85);
     let ledger_digest = ledger_digest(records).unwrap_or_else(|_| "unavailable".to_string());
@@ -157,7 +172,9 @@ pub fn build_brief(
 
         let best_observed = task_records
             .iter()
-            .filter_map(|record| candidate_brief(record, min_gain, planned_looks, noise))
+            .filter_map(|record| {
+                candidate_brief(record, latest_round, min_gain, planned_looks, noise)
+            })
             .max_by(|left, right| {
                 left.mean_delta
                     .total_cmp(&right.mean_delta)
@@ -276,6 +293,28 @@ pub fn build_brief(
                 .then_with(|| left.family_id.cmp(&right.family_id))
         });
         let retired_families = retired_index.len();
+        let mut seen_sigs = BTreeSet::new();
+        let mut retired_signatures_compact = Vec::new();
+        let mut retired_by_recent = retired_index.clone();
+        retired_by_recent.sort_by(|left, right| {
+            right
+                .last_round
+                .cmp(&left.last_round)
+                .then_with(|| left.family_id.cmp(&right.family_id))
+        });
+        for entry in &retired_by_recent {
+            let label = entry
+                .mechanism_summary
+                .as_deref()
+                .unwrap_or(entry.family_id.as_str())
+                .to_string();
+            if seen_sigs.insert(label.to_lowercase()) {
+                retired_signatures_compact.push(label);
+            }
+            if retired_signatures_compact.len() >= max_retired_signatures {
+                break;
+            }
+        }
         let retired_families_hidden = retired_families.saturating_sub(max_retired);
         if retired_families_hidden > 0 {
             truncated = true;
@@ -302,16 +341,30 @@ pub fn build_brief(
             confirm_queue,
             active_families,
             retired_index,
+            retired_signatures_compact,
             exact_duplicate_groups,
         });
     }
 
     let mut warnings = Vec::new();
-    if noise.is_none() {
-        warnings.push(
+    match noise {
+        None => warnings.push(
             "noise model absent: candidate evidence is point-only unless a candidate has repeats"
                 .to_string(),
-        );
+        ),
+        Some(model) if model.confidence_tier == "low_confidence_proxy" => warnings.push(format!(
+            "using low-confidence proxy noise model (method={}); treat confirmation decisions as provisional",
+            model.calibration_method
+        )),
+        Some(_) => {}
+    }
+    for task in &tasks {
+        if task.submitted_candidates == 0 {
+            warnings.push(format!(
+                "task `{}` has 0 submitted labels: submission-miss guard is n/a and cannot verify zero misses",
+                task.task_id
+            ));
+        }
     }
     if let Some(source_task) = noise.and_then(|model| model.source_task_id.as_deref()) {
         if tasks.iter().any(|task| task.task_id != source_task) {
@@ -335,6 +388,7 @@ pub fn build_brief(
 /// Summarize one candidate without inventing evidence from missing values.
 fn candidate_brief(
     record: &LedgerRecord,
+    latest_round: u32,
     min_gain: f64,
     planned_looks: usize,
     noise: Option<&NoiseModel>,
@@ -348,6 +402,7 @@ fn candidate_brief(
         candidate_id: record.candidate_id.clone(),
         name: record.name.clone(),
         round: record.round,
+        rounds_behind_latest: latest_round.saturating_sub(record.round),
         samples: samples.len(),
         mean_delta,
         evidence: classify_evidence_sequential(&samples, min_gain, noise, planned_looks),
@@ -487,14 +542,23 @@ pub fn render_markdown(brief: &Brief) -> String {
         ));
         if let Some(best) = &task.best_observed {
             let rejected_tag = if best.rejected { " [rejected]" } else { "" };
+            let freshness = if best.rounds_behind_latest > 0 {
+                format!(
+                    ", r{} ({} rounds behind latest r{})",
+                    best.round, best.rounds_behind_latest, task.latest_round
+                )
+            } else {
+                format!(", r{}", best.round)
+            };
             lines.push(format!(
-                "- Best observed: `{}`{} ({}) mean delta {:.3}, samples {}, evidence `{}`",
+                "- Best observed: `{}`{} ({}) mean delta {:.3}, samples {}, evidence `{}`{}",
                 best.name,
                 rejected_tag,
                 best.candidate_id,
                 best.mean_delta,
                 best.samples,
-                evidence_label(&best.evidence)
+                evidence_label(&best.evidence),
+                freshness
             ));
         } else {
             lines.push("- Best observed: unavailable (no numeric deltas)".to_string());
@@ -590,9 +654,17 @@ pub fn render_markdown(brief: &Brief) -> String {
             }
         }
         lines.push(format!(
-            "- retired families hidden: {}",
+            "- retired families hidden in table: {}",
             task.retired_families_hidden
         ));
+        if !task.retired_signatures_compact.is_empty() {
+            lines.push(format!(
+                "- retired signatures ({}/{}): {}",
+                task.retired_signatures_compact.len(),
+                task.retired_families,
+                task.retired_signatures_compact.join(", ")
+            ));
+        }
         lines.push(String::new());
     }
     if !brief.warnings.is_empty() {
@@ -646,9 +718,22 @@ mod tests {
             source_task_id: Some("task".to_string()),
             source_world_id: Some("world".to_string()),
             source_candidate_id: Some("champ".to_string()),
+            calibration_method: "paired_replicates".to_string(),
+            confidence_tier: "calibrated".to_string(),
         };
 
-        let brief = build_brief(&[best_rej, mid], None, 12, 8, 3.0, 2, Some(&noise));
+        let brief = build_brief(
+            &[best_rej, mid],
+            &BriefOptions {
+                task_filter: None,
+                max_families: 12,
+                max_retired: 8,
+                max_retired_signatures: 120,
+                min_gain: 3.0,
+                max_confirmations: 2,
+                noise: Some(&noise),
+            },
+        );
         assert_eq!(brief.schema_version, 2);
         let task = &brief.tasks[0];
         assert!(task.best_observed.as_ref().unwrap().rejected);

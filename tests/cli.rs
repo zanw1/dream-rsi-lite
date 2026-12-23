@@ -654,3 +654,274 @@ fn multi_world_example_passes_full_pipeline() {
             .success();
     }
 }
+
+#[test]
+fn admit_reviews_legacy_exact_match_and_seenba_rename_and_rejects_under_strict_near() {
+    let directory = tempdir().unwrap();
+    let legacy = directory.path().join("legacy.jsonl");
+    let ledger = directory.path().join("ledger.jsonl");
+    fs::write(
+        &legacy,
+        [
+            r#"{"field":"grid-path","round":77,"probe":"holdout77","gain_pct":6.05,"rejected":false,"submitted":false,"fail_class":"adopted_candidate","source":"r77"}"#,
+            r#"{"field":"grid-path","round":108,"probe":"seenBA","gain_pct":-1.7,"rejected":true,"submitted":false,"fail_class":"weak_underexplored","source":"r108"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "import",
+            legacy.to_str().unwrap(),
+            "--output",
+            ledger.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let exact_cand = directory.path().join("exact_legacy.json");
+    fs::write(
+        &exact_cand,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "task_id": "grid-path",
+            "world_id": "legacy-unversioned:grid-path",
+            "round": 121,
+            "name": "holdout77",
+            "origin": "new",
+            "mechanism": {"signature": "holdout77", "provenance": "explicit"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "admit",
+            ledger.to_str().unwrap(),
+            exact_cand.to_str().unwrap(),
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicates::str::contains("Review"))
+        .stdout(predicates::str::contains(
+            "legacy_signature_match_review_required",
+        ));
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "admit",
+            ledger.to_str().unwrap(),
+            exact_cand.to_str().unwrap(),
+            "--strict-near",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicates::str::contains("Reject"));
+
+    let rename_cand = directory.path().join("seenba_rename.json");
+    fs::write(
+        &rename_cand,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "task_id": "grid-path",
+            "world_id": "legacy-unversioned:grid-path",
+            "round": 121,
+            "name": "seenBACache",
+            "origin": "new",
+            "mechanism": {"signature": "seenBACache", "description": "cache seen BA", "provenance": "explicit"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "admit",
+            ledger.to_str().unwrap(),
+            rename_cand.to_str().unwrap(),
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicates::str::contains("identifier_rename"))
+        .stdout(predicates::str::contains("[rejected]"));
+}
+
+#[test]
+fn append_accepts_null_fail_class_and_reports_field_path_on_type_error() {
+    let directory = tempdir().unwrap();
+    let ledger = directory.path().join("ledger.jsonl");
+    fs::write(&ledger, "").unwrap();
+    let ok_rec = directory.path().join("ok.json");
+    fs::write(
+        &ok_rec,
+        serde_json::json!({
+            "schema_version": 2,
+            "candidate_id": "null-fc-1",
+            "task_id": "task",
+            "world_id": "world",
+            "round": 1,
+            "name": "cand-null",
+            "fail_class": null,
+            "evaluations": [{"id": "null-fc-1:e0", "delta": 1.2}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["append", ledger.to_str().unwrap(), ok_rec.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let bad_rec = directory.path().join("bad.json");
+    fs::write(
+        &bad_rec,
+        serde_json::json!({
+            "schema_version": 2,
+            "candidate_id": "bad-fc-2",
+            "task_id": "task",
+            "world_id": "world",
+            "round": 2,
+            "name": "cand-bad",
+            "fail_class": 123,
+            "evaluations": [{"id": "bad-fc-2:e0", "delta": "bad"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "append",
+            ledger.to_str().unwrap(),
+            bad_rec.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("field 'fail_class'"))
+        .stderr(predicates::str::contains("field 'evaluations[0].delta'"));
+}
+
+#[test]
+fn calibrate_guides_user_when_no_replicates_and_supports_proxy_fallback() {
+    let directory = tempdir().unwrap();
+    let legacy = directory.path().join("legacy.jsonl");
+    let noise = directory.path().join("proxy.json");
+    fs::write(
+        &legacy,
+        [
+            r#"{"field":"grid-path","round":1,"probe":"rbitPhase","gain_pct":0.0}"#,
+            r#"{"field":"grid-path","round":2,"probe":"rbitPhase","gain_pct":0.3}"#,
+            r#"{"field":"grid-path","round":3,"probe":"seenBA","gain_pct":-1.7}"#,
+            r#"{"field":"grid-path","round":4,"probe":"seenBA","gain_pct":-1.5}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["calibrate", legacy.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("candidates_with_replicates=0"))
+        .stderr(predicates::str::contains("--fallback-repeated-probes"));
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "calibrate",
+            legacy.to_str().unwrap(),
+            "--fallback-repeated-probes",
+            "--output",
+            noise.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&noise).unwrap()).unwrap();
+    assert_eq!(saved["confidence_tier"], "low_confidence_proxy");
+}
+
+#[test]
+fn template_outputs_valid_minimal_record_that_appends_cleanly() {
+    let directory = tempdir().unwrap();
+    let ledger = directory.path().join("ledger.jsonl");
+    let rec = directory.path().join("min.json");
+    fs::write(&ledger, "").unwrap();
+
+    let tpl = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "template",
+            "--profile",
+            "minimal",
+            "--task",
+            "t1",
+            "--round",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(tpl.status.success());
+    fs::write(&rec, &tpl.stdout).unwrap();
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["append", ledger.to_str().unwrap(), rec.to_str().unwrap()])
+        .assert()
+        .success();
+}
+
+#[test]
+fn backfill_extracts_missing_rounds_into_valid_v2_drafts() {
+    let directory = tempdir().unwrap();
+    let r117 = directory.path().join("round117");
+    fs::create_dir_all(&r117).unwrap();
+    fs::write(
+        r117.join("REPORT.md"),
+        "- **fastHash** 0.9450 已提交\n- **slowProbe** 1.0300 否决\n",
+    )
+    .unwrap();
+    let out = directory.path().join("drafts.jsonl");
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "backfill",
+            directory.path().to_str().unwrap(),
+            "--task",
+            "jsonl-groupby",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("extracted=2"));
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["validate", out.to_str().unwrap()])
+        .assert()
+        .success();
+}
+
+#[test]
+fn drift_strict_exits_nonzero_when_insufficient_and_show_missing_exits_nonzero() {
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["drift", "examples/sample_ledger.jsonl", "--strict"])
+        .assert()
+        .code(1);
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "show",
+            "examples/sample_ledger.jsonl",
+            "--candidate-id",
+            "does-not-exist",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("not found"));
+}

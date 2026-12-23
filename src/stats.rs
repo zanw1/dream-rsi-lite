@@ -15,6 +15,18 @@ pub struct NoiseModel {
     pub source_world_id: Option<String>,
     #[serde(default)]
     pub source_candidate_id: Option<String>,
+    #[serde(default = "default_calibration_method")]
+    pub calibration_method: String,
+    #[serde(default = "default_confidence_tier")]
+    pub confidence_tier: String,
+}
+
+fn default_calibration_method() -> String {
+    "paired_replicates".to_string()
+}
+
+fn default_confidence_tier() -> String {
+    "calibrated".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -84,7 +96,129 @@ pub fn calibrate_noise(samples: &[f64]) -> Result<NoiseModel> {
         source_task_id: None,
         source_world_id: None,
         source_candidate_id: None,
+        calibration_method: default_calibration_method(),
+        confidence_tier: default_confidence_tier(),
     })
+}
+
+/// Estimate a low-confidence proxy noise model from pairwise differences of
+/// non-placeholder records sharing the same normalized signature within a task.
+pub fn estimate_proxy_noise_from_repeated_signatures(
+    records: &[crate::model::LedgerRecord],
+    task_filter: Option<&str>,
+) -> Result<NoiseModel> {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<(&str, String), Vec<f64>> = BTreeMap::new();
+    for record in records {
+        if task_filter.is_some_and(|task| record.task_id != task) {
+            continue;
+        }
+        if crate::model::is_generic_placeholder_name(&record.name) {
+            continue;
+        }
+        let Some(sig) = record.mechanism.normalized_signature(&record.name) else {
+            continue;
+        };
+        let deltas = record.deltas();
+        if deltas.is_empty() {
+            continue;
+        }
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        groups
+            .entry((record.task_id.as_str(), sig))
+            .or_default()
+            .push(mean);
+    }
+
+    let mut diffs = Vec::new();
+    for values in groups.into_values() {
+        if values.len() < 2 {
+            continue;
+        }
+        for pair in values.windows(2) {
+            let scaled = (pair[1] - pair[0]) / std::f64::consts::SQRT_2;
+            if scaled.is_finite() {
+                diffs.push(scaled);
+                diffs.push(-scaled);
+            }
+        }
+    }
+    if diffs.len() < 4 {
+        bail!(
+            "found {} non-placeholder repeated-signature pair(s); at least 2 pairs are required for proxy noise estimation",
+            diffs.len() / 2
+        );
+    }
+    let mut model = calibrate_noise(&diffs)?;
+    model.source_task_id = task_filter.map(ToOwned::to_owned);
+    model.source_candidate_id = Some("proxy:repeated-signatures".to_string());
+    model.calibration_method = "repeated_signature_proxy".to_string();
+    model.confidence_tier = "low_confidence_proxy".to_string();
+    Ok(model)
+}
+
+/// Estimate a coarse low-confidence proxy noise band from the central
+/// distribution (median ± 3*IQR) of a task's recorded numeric deltas.
+pub fn estimate_proxy_noise_from_task_distribution(
+    records: &[crate::model::LedgerRecord],
+    task_id: &str,
+) -> Result<NoiseModel> {
+    let mut values: Vec<f64> = records
+        .iter()
+        .filter(|record| record.task_id == task_id)
+        .flat_map(|record| record.deltas())
+        .filter(|value| value.is_finite())
+        .collect();
+    if values.len() < 4 {
+        bail!(
+            "task `{task_id}` has {} numeric delta(s); at least 4 are required for task-band proxy estimation",
+            values.len()
+        );
+    }
+    values.sort_by(f64::total_cmp);
+    let q1 = values[(values.len() - 1) / 4];
+    let q3 = values[((values.len() - 1) * 3) / 4];
+    let iqr = (q3 - q1).max(0.0);
+    let med = median(&values);
+    let filtered: Vec<f64> = if iqr > 0.0 {
+        let low = med - 3.0 * iqr;
+        let high = med + 3.0 * iqr;
+        let kept: Vec<f64> = values
+            .iter()
+            .copied()
+            .filter(|v| *v >= low && *v <= high)
+            .collect();
+        if kept.len() >= 4 {
+            kept
+        } else {
+            values.clone()
+        }
+    } else {
+        values.clone()
+    };
+
+    let mut model = calibrate_noise(&filtered)?;
+    model.mean = 0.0;
+    let deviations: Vec<f64> = filtered
+        .iter()
+        .map(|v| (v - median(&filtered)).abs())
+        .collect();
+    let mad_sigma = 1.4826 * median(&deviations);
+    model.robust_sigma = mad_sigma;
+    let effective_sigma = if mad_sigma > 0.0 {
+        mad_sigma
+    } else {
+        model.stdev
+    };
+    let critical = student_t_critical(filtered.len().saturating_sub(1).max(1), 0.05);
+    model.ci95_halfwidth = critical * effective_sigma / (filtered.len() as f64).sqrt();
+    model.noise_band = critical * effective_sigma;
+    model.source_task_id = Some(task_id.to_string());
+    model.source_candidate_id = Some(format!("proxy:task-band:{task_id}"));
+    model.calibration_method = "task_distribution_proxy".to_string();
+    model.confidence_tier = "low_confidence_proxy".to_string();
+    Ok(model)
 }
 
 /// Classify observed deltas without turning one noisy measurement into a
@@ -419,6 +553,8 @@ mod tests {
             source_task_id: None,
             source_world_id: None,
             source_candidate_id: None,
+            calibration_method: "paired_replicates".to_string(),
+            confidence_tier: "calibrated".to_string(),
         };
         let single = classify_evidence(&[5.2], 3.0, Some(&noise));
         let sequential = classify_evidence_sequential(&[5.2], 3.0, Some(&noise), 3);
@@ -448,5 +584,33 @@ mod tests {
                 "df={df}, alpha={alpha}: expected {expected}, got {actual}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_noise_estimators_mark_low_confidence() {
+        use crate::model::{current_test_record, MechanismProvenance};
+
+        let make = |id: &str, name: &str, delta: f64| {
+            let mut r = current_test_record(id, name);
+            r.mechanism.signature = Some(name.to_string());
+            r.mechanism.provenance = MechanismProvenance::LegacyName;
+            r.evaluations[0].delta = Some(delta);
+            r
+        };
+        let records = vec![
+            make("1", "rbitPhase", 0.0),
+            make("2", "rbitPhase", 0.3),
+            make("3", "seenBA", -1.7),
+            make("4", "seenBA", -1.5),
+            make("5", "cand1", 0.2),
+            make("6", "cand2", -0.1),
+        ];
+        let rep_proxy = estimate_proxy_noise_from_repeated_signatures(&records, None).unwrap();
+        assert_eq!(rep_proxy.confidence_tier, "low_confidence_proxy");
+        assert_eq!(rep_proxy.calibration_method, "repeated_signature_proxy");
+
+        let band_proxy = estimate_proxy_noise_from_task_distribution(&records, "task").unwrap();
+        assert_eq!(band_proxy.confidence_tier, "low_confidence_proxy");
+        assert_eq!(band_proxy.calibration_method, "task_distribution_proxy");
     }
 }

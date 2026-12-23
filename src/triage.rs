@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -116,11 +116,25 @@ pub fn analyze_triage(
     noise: Option<&NoiseModel>,
 ) -> TriageReport {
     let planned_looks = max_confirmations.saturating_add(1).max(1);
-    let anchored_families: BTreeSet<(&str, String)> = records
-        .iter()
-        .filter(|record| record.deltas().iter().any(|value| *value >= min_gain))
-        .map(|record| (record.task_id.as_str(), record.resolved_family()))
-        .collect();
+    let mut anchored_families: BTreeMap<(&str, String), (String, f64)> = BTreeMap::new();
+    for record in records {
+        let deltas = record.deltas();
+        if deltas.is_empty() {
+            continue;
+        }
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        if mean >= min_gain {
+            let key = (record.task_id.as_str(), record.resolved_family());
+            anchored_families
+                .entry(key)
+                .and_modify(|existing| {
+                    if mean > existing.1 {
+                        *existing = (record.candidate_id.clone(), mean);
+                    }
+                })
+                .or_insert_with(|| (record.candidate_id.clone(), mean));
+        }
+    }
 
     let mut summary = TriageSummary::default();
     let mut items = Vec::new();
@@ -134,10 +148,11 @@ pub fn analyze_triage(
         let deltas = record.deltas();
         let evidence = classify_evidence_sequential(&deltas, min_gain, noise, planned_looks);
         let family = record.resolved_family();
-        let has_family_anchor =
-            anchored_families.contains(&(record.task_id.as_str(), family.clone()));
+        let anchor = anchored_families.get(&(record.task_id.as_str(), family.clone()));
+        let mean_opt = evidence.mean();
+        let is_low_or_missing = mean_opt.is_none_or(|value| value < min_gain);
 
-        let (action, remaining_confirmations, reason) = if record.submitted {
+        let (action, remaining_confirmations, mut reason) = if record.submitted {
             (
                 TriageAction::AlreadySubmitted,
                 0,
@@ -145,13 +160,25 @@ pub fn analyze_triage(
             )
         } else if record.fail_class == "fixable"
             && !evidence.is_confirmed_gain()
-            && (has_family_anchor || deltas.is_empty())
+            && is_low_or_missing
+            && (anchor.is_some() || deltas.is_empty())
         {
-            (
-                TriageAction::Repair,
-                0,
-                "fixable failure on an anchored or unevaluated route; reserve at most one repair slot".to_string(),
-            )
+            let detail = match (mean_opt, anchor) {
+                (Some(mean), Some((anchor_id, anchor_mean))) => format!(
+                    "fail_class=fixable; mean={mean:.3} < min_gain {min_gain:.3}; anchored by {anchor_id} (+{anchor_mean:.3})"
+                ),
+                (None, Some((anchor_id, anchor_mean))) => format!(
+                    "fail_class=fixable; no numeric delta recorded; anchored by {anchor_id} (+{anchor_mean:.3})"
+                ),
+                (Some(mean), None) => format!(
+                    "fail_class=fixable; mean={mean:.3} < min_gain {min_gain:.3}; reserve at most one repair slot"
+                ),
+                (None, None) => {
+                    "fail_class=fixable; no numeric delta recorded; reserve at most one repair slot"
+                        .to_string()
+                }
+            };
+            (TriageAction::Repair, 0, detail)
         } else {
             match &evidence {
                 EvidenceState::Gain { lower, .. } => (
@@ -198,6 +225,12 @@ pub fn analyze_triage(
                 ),
             }
         };
+        if record.fail_class == "fixable"
+            && action != TriageAction::Repair
+            && action != TriageAction::AlreadySubmitted
+        {
+            reason.push_str("; note: fail_class=fixable");
+        }
 
         let (ci_lower, ci_upper) = match evidence {
             EvidenceState::Gain { lower, upper, .. }
@@ -240,11 +273,16 @@ pub fn analyze_triage(
     });
 
     let mut warnings = Vec::new();
-    if noise.is_none() {
-        warnings.push(
+    match noise {
+        None => warnings.push(
             "no noise model supplied: single measurements stay needs_calibration instead of promote/reject"
                 .to_string(),
-        );
+        ),
+        Some(model) if model.confidence_tier == "low_confidence_proxy" => warnings.push(format!(
+            "using low-confidence proxy noise model (method={}); treat promote/reject/park as provisional",
+            model.calibration_method
+        )),
+        Some(_) => {}
     }
     if let Some(source_task) = noise.and_then(|model| model.source_task_id.as_deref()) {
         if items.iter().any(|item| item.task_id != source_task) {
@@ -315,6 +353,8 @@ mod tests {
             source_task_id: Some("task".to_string()),
             source_world_id: Some("world".to_string()),
             source_candidate_id: Some("champ".to_string()),
+            calibration_method: "paired_replicates".to_string(),
+            confidence_tier: "calibrated".to_string(),
         };
 
         let mut submitted = make_candidate("sub", "f-sub", &[Some(10.0)]);
@@ -364,5 +404,14 @@ mod tests {
             None,
         );
         assert_eq!(uncal.items[0].action, TriageAction::NeedsCalibration);
+    }
+
+    #[test]
+    fn high_gain_fixable_candidate_is_not_classified_as_repair() {
+        let mut high = make_candidate("bench81c", "f-bench", &[Some(23.4)]);
+        high.fail_class = "fixable".to_string();
+        let report = analyze_triage(&[high], None, None, 3.0, 2, None);
+        assert_eq!(report.items[0].action, TriageAction::NeedsCalibration);
+        assert!(report.items[0].reason.contains("fail_class=fixable"));
     }
 }

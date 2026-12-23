@@ -3,25 +3,38 @@ use std::io::{stdout, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use dream_rsi_lite::audit::audit;
+use dream_rsi_lite::audit::audit_with_expected_round;
+use dream_rsi_lite::backfill::extract_backfill_drafts;
 use dream_rsi_lite::backtest::{run_backtest, BacktestConfig, BacktestReport};
-use dream_rsi_lite::brief::{build_brief, render_markdown};
+use dream_rsi_lite::brief::{build_brief, render_markdown, BriefOptions};
 use dream_rsi_lite::chain::{append_to_chain, stamp_chain, verify_chain, ChainStatus};
 use dream_rsi_lite::cost::CostConfig;
 use dream_rsi_lite::dedup::analyze_dedup;
 use dream_rsi_lite::dream::{run_dream, DreamConfig, DreamReport};
-use dream_rsi_lite::drift::{analyze_drift, DriftReport};
+use dream_rsi_lite::drift::{analyze_drift, DriftReport, DriftStatus};
 use dream_rsi_lite::intake::{
     decide_admission, AdmissionDecision, AdmissionPolicy, AdmissionStatus, CandidateIntake,
 };
 use dream_rsi_lite::load_ledger;
-use dream_rsi_lite::model::validate_parent_links;
+use dream_rsi_lite::model::{
+    parse_json_with_field_diagnostics, parse_ledger_record_json, validate_parent_links,
+};
 use dream_rsi_lite::replay::{replay_all, PolicyReport, ReplayConfig};
-use dream_rsi_lite::stats::{calibrate_noise, NoiseModel};
+use dream_rsi_lite::stats::{
+    calibrate_noise, estimate_proxy_noise_from_repeated_signatures,
+    estimate_proxy_noise_from_task_distribution, NoiseModel,
+};
 use dream_rsi_lite::triage::{analyze_triage, TriageReport};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TemplateProfile {
+    Minimal,
+    Recommended,
+    Intake,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,11 +64,40 @@ enum Command {
         #[arg(long)]
         recorded_at: Option<String>,
     },
-    /// Report missing values, gaps, lineage, and label coverage.
+    /// Report missing values, gaps, lineage, freshness, and label coverage.
     Audit {
         input: PathBuf,
         #[arg(long, default_value_t = 3.0)]
         min_gain: f64,
+        #[arg(long)]
+        expected_latest_round: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print minimal, recommended, or intake JSON record templates.
+    Template {
+        #[arg(long, value_enum, default_value_t = TemplateProfile::Minimal)]
+        profile: TemplateProfile,
+        #[arg(long, default_value = "my-task")]
+        task: String,
+        #[arg(long, default_value = "world-day-1")]
+        world_id: String,
+        #[arg(long, default_value_t = 1)]
+        round: u32,
+    },
+    /// Extract unrecorded REPORT.md rounds into draft canonical v2 JSONL.
+    Backfill {
+        report_dir: PathBuf,
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value = "backfill-world")]
+        world_id: String,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        #[arg(long)]
+        from_round: Option<u32>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -78,6 +120,8 @@ enum Command {
         max_families: usize,
         #[arg(long, default_value_t = 8)]
         max_retired: usize,
+        #[arg(long, default_value_t = 120)]
+        max_retired_signatures: usize,
         #[arg(long, default_value_t = 3.0)]
         min_gain: f64,
         #[arg(long, default_value_t = 2)]
@@ -128,6 +172,8 @@ enum Command {
         fallback_width: usize,
         #[arg(long, default_value_t = 8)]
         hard_max_width: usize,
+        #[arg(long, default_value_t = 5)]
+        protocol_widen_min: usize,
         #[arg(long)]
         cost_config: Option<PathBuf>,
         #[arg(long)]
@@ -149,10 +195,12 @@ enum Command {
     Admit {
         input: PathBuf,
         candidate: PathBuf,
-        #[arg(long, default_value_t = 0.85)]
+        #[arg(long, default_value_t = 0.65)]
         near_threshold: f64,
         #[arg(long)]
         strict_near: bool,
+        #[arg(long)]
+        quiet: bool,
         #[arg(long)]
         json: bool,
         #[arg(short, long)]
@@ -163,6 +211,12 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         candidate_id: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        fallback_repeated_probes: bool,
+        #[arg(long)]
+        fallback_task_band: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -214,6 +268,8 @@ enum Command {
         #[arg(long)]
         noise_model: Option<PathBuf>,
         #[arg(long)]
+        strict: bool,
+        #[arg(long)]
         json: bool,
     },
 }
@@ -238,14 +294,68 @@ fn run(cli: Cli) -> Result<()> {
         Command::Audit {
             input,
             min_gain,
+            expected_latest_round,
             json,
         } => {
             let records = load_and_require_parent_links(&input, false)?;
-            let report = audit(&records, min_gain);
+            let report = audit_with_expected_round(&records, min_gain, expected_latest_round);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_audit(&report);
+            }
+            Ok(())
+        }
+        Command::Template {
+            profile,
+            task,
+            world_id,
+            round,
+        } => {
+            print_template(profile, &task, &world_id, round)?;
+            Ok(())
+        }
+        Command::Backfill {
+            report_dir,
+            task,
+            world_id,
+            ledger,
+            from_round,
+            output,
+            json,
+        } => {
+            let existing = match ledger.as_deref() {
+                Some(path) => load_ledger(path)?,
+                None => Vec::new(),
+            };
+            let report =
+                extract_backfill_drafts(&report_dir, &task, &world_id, &existing, from_round)?;
+            if let Some(out_path) = output {
+                let mut file = BufWriter::new(
+                    File::create(&out_path)
+                        .with_context(|| format!("create {}", out_path.display()))?,
+                );
+                for record in &report.records {
+                    serde_json::to_writer(&mut file, record)?;
+                    file.write_all(b"\n")?;
+                }
+                file.flush()?;
+                if !json {
+                    println!(
+                        "backfill: scanned={} skipped_existing_rounds={} extracted={} -> {}",
+                        report.scanned_reports,
+                        report.skipped_existing_rounds,
+                        report.extracted_records,
+                        out_path.display()
+                    );
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.records.is_empty() || !report.warnings.is_empty() {
+                for warning in &report.warnings {
+                    println!("warning: {warning}");
+                }
             }
             Ok(())
         }
@@ -283,6 +393,7 @@ fn run(cli: Cli) -> Result<()> {
             task,
             max_families,
             max_retired,
+            max_retired_signatures,
             min_gain,
             max_confirmations,
             max_bytes,
@@ -293,12 +404,15 @@ fn run(cli: Cli) -> Result<()> {
             let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
             let brief = build_brief(
                 &records,
-                task.as_deref(),
-                max_families,
-                max_retired,
-                min_gain,
-                max_confirmations,
-                noise.as_ref(),
+                &BriefOptions {
+                    task_filter: task.as_deref(),
+                    max_families,
+                    max_retired,
+                    max_retired_signatures,
+                    min_gain,
+                    max_confirmations,
+                    noise: noise.as_ref(),
+                },
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&brief)?);
@@ -348,6 +462,7 @@ fn run(cli: Cli) -> Result<()> {
             max_confirmations,
             fallback_width,
             hard_max_width,
+            protocol_widen_min,
             cost_config,
             noise_model,
             output,
@@ -373,6 +488,7 @@ fn run(cli: Cli) -> Result<()> {
                     seed,
                     fallback_width,
                     hard_max_width,
+                    protocol_widen_min,
                 },
             );
             let serialized = serde_json::to_string_pretty(&report)?;
@@ -425,14 +541,17 @@ fn run(cli: Cli) -> Result<()> {
             candidate,
             near_threshold,
             strict_near,
+            quiet,
             json,
             output,
         } => {
             let records = load_and_require_parent_links(&input, true)?;
-            let file = File::open(&candidate)
-                .with_context(|| format!("open candidate {}", candidate.display()))?;
-            let intake: CandidateIntake = serde_json::from_reader(file)
-                .with_context(|| format!("parse candidate {}", candidate.display()))?;
+            let raw = fs::read_to_string(&candidate)
+                .with_context(|| format!("read candidate {}", candidate.display()))?;
+            let intake: CandidateIntake =
+                parse_json_with_field_diagnostics(&raw, "candidate intake")
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("parse candidate {}", candidate.display()))?;
             let decision = decide_admission(
                 &records,
                 &intake,
@@ -444,7 +563,7 @@ fn run(cli: Cli) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&decision)?);
             } else {
-                print_admission(&decision);
+                print_admission(&decision, quiet);
             }
             if let Some(path) = output {
                 fs::write(
@@ -463,8 +582,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Calibrate {
             input,
             candidate_id,
+            task,
+            fallback_repeated_probes,
+            fallback_task_band,
             output,
-        } => calibrate_command(&input, candidate_id.as_deref(), output.as_deref()),
+        } => calibrate_command(
+            &input,
+            candidate_id.as_deref(),
+            task.as_deref(),
+            fallback_repeated_probes,
+            fallback_task_band,
+            output.as_deref(),
+        ),
         Command::Replay {
             input,
             min_gain,
@@ -535,6 +664,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Drift {
             input,
             noise_model,
+            strict,
             json,
         } => {
             let records = load_and_require_parent_links(&input, false)?;
@@ -544,6 +674,16 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_drift(&report);
+            }
+            if strict
+                && !report.groups.iter().any(|group| {
+                    matches!(
+                        group.status,
+                        DriftStatus::Stable | DriftStatus::DriftDetected
+                    )
+                })
+            {
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -599,9 +739,10 @@ fn append_record(
     } else if chain.status != ChainStatus::Valid {
         bail!("append requires a valid hash-chained ledger; run import first");
     }
-    let file = File::open(record_path)
-        .with_context(|| format!("open record {}", record_path.display()))?;
-    let mut record: dream_rsi_lite::model::LedgerRecord = serde_json::from_reader(file)
+    let raw = fs::read_to_string(record_path)
+        .with_context(|| format!("read record {}", record_path.display()))?;
+    let mut record = parse_ledger_record_json(&raw)
+        .map_err(anyhow::Error::msg)
         .with_context(|| format!("parse record {}", record_path.display()))?;
     if record.actor.is_none() {
         record.actor = actor.map(ToOwned::to_owned);
@@ -703,48 +844,198 @@ fn validate_cost_completeness(
     Ok(())
 }
 
-/// Calibrate and optionally persist noise from a repeated candidate.
+/// Calibrate and optionally persist noise from paired replicates or an
+/// explicitly requested low-confidence proxy fallback.
 fn calibrate_command(
     input: &Path,
     candidate_id: Option<&str>,
+    task: Option<&str>,
+    fallback_repeated_probes: bool,
+    fallback_task_band: bool,
     output: Option<&Path>,
 ) -> Result<()> {
     let records = load_ledger(input)?;
-    let selected = match candidate_id {
-        Some(id) => records
+    if records.is_empty() {
+        bail!("ledger is empty; cannot calibrate noise");
+    }
+    let model = if let Some(id) = candidate_id {
+        let selected = records
             .iter()
             .find(|record| record.candidate_id == id)
-            .with_context(|| format!("candidate `{id}` not found"))?,
-        None => records
+            .with_context(|| format!("candidate `{id}` not found"))?;
+        let samples = selected.deltas();
+        if samples.len() < 2 {
+            bail!(
+                "candidate `{}` has {} numeric deltas; at least 2 paired evaluations of the same candidate are required. Re-run the baseline/champion with paired seeds and append them as evaluations[] on `{}`.",
+                selected.candidate_id,
+                samples.len(),
+                selected.candidate_id
+            );
+        }
+        let mut calibrated = calibrate_noise(&samples)?;
+        calibrated.source_task_id = Some(selected.task_id.clone());
+        calibrated.source_world_id = Some(selected.world_id.clone());
+        calibrated.source_candidate_id = Some(selected.candidate_id.clone());
+        calibrated
+    } else if fallback_repeated_probes {
+        estimate_proxy_noise_from_repeated_signatures(&records, task)?
+    } else if fallback_task_band {
+        let target_task = match task {
+            Some(t) => t.to_string(),
+            None => {
+                let mut tasks: Vec<&str> = records
+                    .iter()
+                    .map(|record| record.task_id.as_str())
+                    .collect();
+                tasks.sort_unstable();
+                tasks.dedup();
+                if tasks.len() == 1 {
+                    tasks[0].to_string()
+                } else {
+                    bail!(
+                        "--fallback-task-band requires --task when ledger contains {} tasks ({})",
+                        tasks.len(),
+                        tasks.join(", ")
+                    );
+                }
+            }
+        };
+        estimate_proxy_noise_from_task_distribution(&records, &target_task)?
+    } else {
+        let total_replicates = records
             .iter()
+            .filter(|record| record.deltas().len() >= 2)
+            .count();
+        if total_replicates == 0 {
+            bail!(
+                "no candidate in this ledger has >= 2 numeric evaluations (candidates_with_replicates=0, total={}).\n\
+                 How to calibrate:\n\
+                 1. Recommended: run the same baseline/champion code >= 4 times with paired seeds and record them in evaluations[] under one candidate_id, then run `dream-rsi calibrate <ledger> --candidate-id <id> -o noise.json`.\n\
+                 2. Provisional fallback (low confidence): pass `--fallback-repeated-probes` (pairwise diff of non-placeholder repeated signatures) or `--fallback-task-band --task <task>` (MAD of central delta distribution).",
+                records.len()
+            );
+        }
+        let selected = records
+            .iter()
+            .filter(|record| task.is_none_or(|t| record.task_id == t))
             .max_by_key(|record| record.deltas().len())
-            .context("ledger is empty")?,
+            .context("no candidates matched --task filter")?;
+        let samples = selected.deltas();
+        if samples.len() < 2 {
+            bail!(
+                "filtered task has no candidate with >= 2 numeric deltas (best candidate `{}` has {}). Add paired replicates or pass `--fallback-repeated-probes` / `--fallback-task-band`.",
+                selected.candidate_id,
+                samples.len()
+            );
+        }
+        let mut calibrated = calibrate_noise(&samples)?;
+        calibrated.source_task_id = Some(selected.task_id.clone());
+        calibrated.source_world_id = Some(selected.world_id.clone());
+        calibrated.source_candidate_id = Some(selected.candidate_id.clone());
+        calibrated
     };
-    let samples = selected.deltas();
-    if samples.len() < 2 {
-        bail!(
-            "candidate `{}` has {} numeric deltas; at least two are required",
-            selected.candidate_id,
-            samples.len()
-        );
-    }
-    let mut model = calibrate_noise(&samples)?;
-    model.source_task_id = Some(selected.task_id.clone());
-    model.source_world_id = Some(selected.world_id.clone());
-    model.source_candidate_id = Some(selected.candidate_id.clone());
+
     let payload = serde_json::to_string_pretty(&model)?;
     if let Some(path) = output {
         fs::write(path, format!("{payload}\n"))
             .with_context(|| format!("write noise model {}", path.display()))?;
         println!(
-            "calibrated {} samples from `{}` -> {}",
-            samples.len(),
-            selected.candidate_id,
+            "calibrated {} samples (method={}, tier={}) -> {}",
+            model.n,
+            model.calibration_method,
+            model.confidence_tier,
             path.display()
         );
     } else {
         println!("{payload}");
     }
+    Ok(())
+}
+
+/// Emit a copy-pasteable JSON template for append or admit.
+fn print_template(profile: TemplateProfile, task: &str, world_id: &str, round: u32) -> Result<()> {
+    let payload = match profile {
+        TemplateProfile::Minimal => json!({
+            "schema_version": 2,
+            "candidate_id": format!("{task}-r{round}-cand1"),
+            "task_id": task,
+            "world_id": world_id,
+            "round": round,
+            "name": "replace-with-mechanism-name",
+            "evaluations": [
+                {
+                    "id": format!("{task}-r{round}-cand1:e0"),
+                    "delta": null
+                }
+            ],
+            "fail_class": null
+        }),
+        TemplateProfile::Recommended => json!({
+            "schema_version": 2,
+            "candidate_id": format!("{task}-r{round}-cand1"),
+            "task_id": task,
+            "world_id": world_id,
+            "round": round,
+            "day_index": 1,
+            "ordinal": 0,
+            "name": "replace-with-mechanism-name",
+            "parent_id": null,
+            "route_family_id": "fam-mechanism",
+            "origin": "new",
+            "artifact_hash": "sha256:replace-with-code-digest",
+            "mechanism": {
+                "signature": "normalized-mechanism-signature",
+                "description": "concrete algorithmic change",
+                "intervention_point": "where it intervenes",
+                "causal_chain": "why it should improve the target metric",
+                "core_operator": "short operator label",
+                "assumptions": ["same evaluator"],
+                "target_bottleneck": "primary bottleneck",
+                "tags": ["tag1"],
+                "provenance": "explicit"
+            },
+            "evaluations": [
+                {
+                    "id": format!("{task}-r{round}-cand1:e0"),
+                    "metric_name": "gain_pct",
+                    "seed": "s0",
+                    "round": round,
+                    "value": null,
+                    "baseline_value": null,
+                    "delta": 0.0,
+                    "cost_units": 1.0,
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 0,
+                    "eval_calls_billed": 1,
+                    "wall_seconds": 0.0,
+                    "gpu_seconds": 0.0
+                }
+            ],
+            "submitted": false,
+            "rejected": false,
+            "fail_class": "weak_underexplored",
+            "source": "path/to/report.md"
+        }),
+        TemplateProfile::Intake => json!({
+            "task_id": task,
+            "world_id": world_id,
+            "round": round,
+            "ordinal": 0,
+            "name": "replace-with-mechanism-name",
+            "parent_id": null,
+            "route_family_id": "fam-mechanism",
+            "origin": "new",
+            "artifact_hash": null,
+            "mechanism": {
+                "signature": "normalized-mechanism-signature",
+                "description": "concrete algorithmic change",
+                "core_operator": "short operator label",
+                "provenance": "explicit"
+            }
+        }),
+    };
+    println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 
@@ -780,6 +1071,25 @@ fn print_audit(report: &dream_rsi_lite::audit::AuditReport) {
         "duplicate names / sigs:    {} / {}",
         report.duplicate_names, report.exact_signature_duplicates
     );
+    if !report.task_freshness.is_empty() && report.task_freshness.len() <= 20 {
+        println!("task freshness:");
+        for tf in &report.task_freshness {
+            let lag_str = tf
+                .lag_behind_expected
+                .map(|lag| format!(" lag={lag}"))
+                .unwrap_or_default();
+            println!(
+                "  {:<18} rounds={}..{} n={} known={} sub={}{}",
+                tf.task_id,
+                tf.min_round,
+                tf.max_round,
+                tf.candidates,
+                tf.known_deltas,
+                tf.submitted_candidates,
+                lag_str
+            );
+        }
+    }
     if !report.warnings.is_empty() {
         println!("warnings:");
         for warning in &report.warnings {
@@ -788,12 +1098,37 @@ fn print_audit(report: &dream_rsi_lite::audit::AuditReport) {
     }
 }
 
-/// Print bounded exact and near-duplicate review results.
+/// Print bounded exact (meaningful vs placeholder) and near-duplicate review results.
 fn print_dedup(report: &dream_rsi_lite::dedup::DedupReport) {
-    println!("exact signature groups: {}", report.exact_groups.len());
-    for group in report.exact_groups.iter().take(20) {
+    let meaningful: Vec<_> = report
+        .exact_groups
+        .iter()
+        .filter(|group| !group.generic_placeholder)
+        .collect();
+    let placeholders: Vec<_> = report
+        .exact_groups
+        .iter()
+        .filter(|group| group.generic_placeholder)
+        .collect();
+    println!(
+        "exact signature groups (meaningful mechanisms): {}",
+        meaningful.len()
+    );
+    for group in meaningful.iter().take(20) {
         println!(
             "  [{}] {} -> {} members",
+            group.task_id,
+            group.signature,
+            group.members.len()
+        );
+    }
+    println!(
+        "generic placeholder groups (low-confidence legacy labels): {}",
+        placeholders.len()
+    );
+    for group in placeholders.iter().take(15) {
+        println!(
+            "  [{}] {} -> {} members [placeholder]",
             group.task_id,
             group.signature,
             group.members.len()
@@ -937,6 +1272,21 @@ fn print_dream(report: &DreamReport) {
         format_optional(report.fixed_baseline_test, 4)
     );
     println!("selected_policy: {}", report.selected_policy.name);
+    let sp = &report.selected_policy;
+    println!(
+        "selected_params: narrow_after={} rest_after={} narrow_cap={} max_confirm={} confirm_batch={} confirmed_gate={} repair_slot={} family_cooldown={}",
+        sp.plateau_narrow_after,
+        sp.plateau_rest_after
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        sp.narrow_cap,
+        sp.max_confirmations,
+        sp.max_confirm_per_batch,
+        sp.use_confirmed_evidence,
+        sp.protect_repair_slot,
+        sp.dedup_family_cooldown
+    );
+    println!("legend: n<N>=narrow_after_plateau_N, r<M|n>=rest_after_M(or_none), c<K>=narrow_cap_K, cd<0|1>=failed_family_cooldown");
     println!(
         "{:<20} {:>10} {:>10} {:>10} {:>8} {:>8} {:>7} {:>7} {:>8}",
         "policy", "train", "test", "vs_fixed", "tr_prb", "te_prb", "tr_grd", "te_grd", "p_val"
@@ -963,8 +1313,13 @@ fn print_dream(report: &DreamReport) {
     if !report.next_round_plans.is_empty() {
         println!("\nnext_round_plans:");
         for plan in &report.next_round_plans {
+            let badge = if plan.confidence_tier == "validated" {
+                "[VALIDATED]"
+            } else {
+                "[ADVISORY / 仅供参考]"
+            };
             println!(
-                "- [{}] mode={} new_probes={} confirm={} repair={} beta={:.2} plateau={} dup={:.1}% | {}",
+                "- {badge} [{}] mode={} new_probes={} confirm={} repair={} beta={:.2} plateau={} dup={:.1}% | {}",
                 plan.task_id,
                 plan.mode,
                 plan.recommended_new_probes,
@@ -975,6 +1330,9 @@ fn print_dream(report: &DreamReport) {
                 plan.recent_duplicate_rate * 100.0,
                 plan.reason
             );
+            if let Some(diff) = &plan.protocol_diff {
+                println!("    protocol_diff: {diff}");
+            }
         }
     }
     if !report.warnings.is_empty() {
@@ -1136,8 +1494,8 @@ fn print_candidate(
     }
 }
 
-/// Print the intake decision and the exact evidence behind a non-allow result.
-fn print_admission(decision: &AdmissionDecision) {
+/// Print the intake decision and the exact evidence behind a result.
+fn print_admission(decision: &AdmissionDecision, quiet: bool) {
     println!("status: {:?}", decision.status);
     println!("gate_version: {}", decision.gate_version);
     println!(
@@ -1161,15 +1519,41 @@ fn print_admission(decision: &AdmissionDecision) {
             decision.exact_signature_matches.join(", ")
         );
     }
+    if !decision.legacy_signature_matches.is_empty() {
+        println!(
+            "legacy signature matches: {}",
+            decision.legacy_signature_matches.join(", ")
+        );
+    }
     if !decision.near_matches.is_empty() {
         println!("near matches:");
         for near in &decision.near_matches {
             println!(
-                "  {:.3} {} ({}){}",
+                "  {:.3} [{}] {} ({}){}{}",
                 near.similarity,
+                near.channel,
                 near.name,
                 near.candidate_id,
-                if near.same_world { " [same world]" } else { "" }
+                if near.same_world { " [same world]" } else { "" },
+                if near.rejected { " [rejected]" } else { "" }
+            );
+        }
+    } else if !decision.top_matches.is_empty() {
+        let header = if decision.legacy_signature_matches.is_empty() {
+            "top matches (below threshold):"
+        } else {
+            "top matches:"
+        };
+        println!("{header}");
+        for top in &decision.top_matches {
+            println!(
+                "  {:.3} [{}] {} ({}){}{}",
+                top.similarity,
+                top.channel,
+                top.name,
+                top.candidate_id,
+                if top.same_world { " [same world]" } else { "" },
+                if top.rejected { " [rejected]" } else { "" }
             );
         }
     }
@@ -1178,6 +1562,11 @@ fn print_admission(decision: &AdmissionDecision) {
     }
     for warning in &decision.warnings {
         println!("warning: {warning}");
+    }
+    if !quiet {
+        for msg in &decision.info {
+            println!("info: {msg}");
+        }
     }
 }
 

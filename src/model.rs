@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -35,7 +35,10 @@ pub enum ModelError {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LedgerRecord {
-    #[serde(default = "default_schema_version")]
+    #[serde(
+        default = "default_schema_version",
+        deserialize_with = "deserialize_null_schema_version"
+    )]
     pub schema_version: u8,
     pub candidate_id: String,
     pub task_id: String,
@@ -43,24 +46,27 @@ pub struct LedgerRecord {
     pub round: u32,
     #[serde(default)]
     pub day_index: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ordinal: u32,
     pub name: String,
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(default)]
     pub route_family_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub origin: Origin,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mechanism: MechanismRecord,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub evaluations: Vec<EvaluationRecord>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub submitted: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rejected: bool,
-    #[serde(default = "default_fail_class")]
+    #[serde(
+        default = "default_fail_class",
+        deserialize_with = "deserialize_null_fail_class"
+    )]
     pub fail_class: String,
     #[serde(default)]
     pub source: Option<String>,
@@ -76,14 +82,17 @@ pub struct LedgerRecord {
     pub actor: Option<String>,
     #[serde(default)]
     pub recorded_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub migration_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EvaluationRecord {
     pub id: String,
-    #[serde(default = "default_metric_name")]
+    #[serde(
+        default = "default_metric_name",
+        deserialize_with = "deserialize_null_metric_name"
+    )]
     pub metric_name: String,
     #[serde(default)]
     pub seed: Option<String>,
@@ -97,7 +106,7 @@ pub struct EvaluationRecord {
     pub baseline_value: Option<f64>,
     #[serde(default)]
     pub delta: Option<f64>,
-    #[serde(default = "default_cost")]
+    #[serde(default = "default_cost", deserialize_with = "deserialize_null_cost")]
     pub cost_units: f64,
     #[serde(default)]
     pub input_tokens: Option<u64>,
@@ -131,13 +140,13 @@ pub struct MechanismRecord {
     pub causal_chain: Option<String>,
     #[serde(default)]
     pub core_operator: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assumptions: Vec<String>,
     #[serde(default)]
     pub target_bottleneck: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub provenance: MechanismProvenance,
 }
 
@@ -369,8 +378,8 @@ pub fn normalize_text(input: &str) -> Option<String> {
 }
 
 /// Split a mechanism description into comparable lexical tokens, emitting
-/// adjacent character bigrams for contiguous CJK runs so Chinese descriptions
-/// without spaces remain searchable.
+/// adjacent character bigrams for contiguous CJK runs and camelCase/digit
+/// sub-parts for ASCII identifiers while preserving full lowercase words.
 pub fn tokens(input: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     let mut latin_buf = String::new();
@@ -378,7 +387,16 @@ pub fn tokens(input: &str) -> std::collections::BTreeSet<String> {
 
     let flush_latin = |buf: &mut String, out: &mut std::collections::BTreeSet<String>| {
         if !buf.is_empty() {
-            out.insert(std::mem::take(buf));
+            let raw = std::mem::take(buf);
+            out.insert(raw.to_lowercase());
+            let parts = split_camel_and_digit_parts(&raw);
+            if parts.len() > 1 {
+                for part in parts {
+                    if part.chars().count() >= 2 {
+                        out.insert(part);
+                    }
+                }
+            }
         }
     };
     let flush_cjk = |buf: &mut Vec<char>, out: &mut std::collections::BTreeSet<String>| {
@@ -395,10 +413,12 @@ pub fn tokens(input: &str) -> std::collections::BTreeSet<String> {
         buf.clear();
     };
 
-    for character in input.chars().flat_map(char::to_lowercase) {
+    for character in input.chars() {
         if is_cjk(character) {
             flush_latin(&mut latin_buf, &mut out);
-            cjk_buf.push(character);
+            for lowered in character.to_lowercase() {
+                cjk_buf.push(lowered);
+            }
         } else if character.is_alphanumeric() {
             flush_cjk(&mut cjk_buf, &mut out);
             latin_buf.push(character);
@@ -410,6 +430,350 @@ pub fn tokens(input: &str) -> std::collections::BTreeSet<String> {
     flush_latin(&mut latin_buf, &mut out);
     flush_cjk(&mut cjk_buf, &mut out);
     out
+}
+
+/// Extract meaningful split sub-tokens from an identifier or signature for
+/// rename detection, dropping pure numbers and version tags like `v1`/`v2`.
+pub fn identifier_tokens(input: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut buf = String::new();
+    let flush = |b: &mut String, set: &mut std::collections::BTreeSet<String>| {
+        if b.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(b);
+        for part in split_camel_and_digit_parts(&raw) {
+            let is_version = part.starts_with('v')
+                && part.len() >= 2
+                && part[1..].chars().all(|ch| ch.is_ascii_digit());
+            let is_digits = part.chars().all(|ch| ch.is_ascii_digit());
+            if part.chars().count() >= 2 && !is_digits && !is_version {
+                set.insert(part);
+            }
+        }
+    };
+
+    for ch in input.chars() {
+        if is_cjk(ch) {
+            flush(&mut buf, &mut out);
+            // Include CJK chars handled via bigram elsewhere; keep single runs
+            // out of ASCII rename tokens unless mixed.
+        } else if ch.is_alphanumeric() {
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut out);
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+/// Split an ASCII/Latin identifier on camelCase, acronym, and alpha/digit boundaries.
+fn split_camel_and_digit_parts(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let curr = chars[i];
+        let next = chars.get(i + 1).copied();
+        let lower_to_upper = prev.is_lowercase() && curr.is_uppercase();
+        let acronym_end =
+            prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase);
+        let alpha_digit_swap = prev.is_alphabetic() != curr.is_alphabetic();
+        if lower_to_upper || acronym_end || alpha_digit_swap {
+            let seg: String = chars[start..i]
+                .iter()
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            start = i;
+        }
+    }
+    let tail: String = chars[start..]
+        .iter()
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Return true for generic legacy probe placeholders that carry little or no
+/// algorithmic mechanism identity (e.g. `cand1`, `bench81b`, `grade-local`).
+pub fn is_generic_placeholder_name(name: &str) -> bool {
+    let Some(norm) = normalize_text(name) else {
+        return true;
+    };
+    const EXACT: [&str; 8] = [
+        "gradelocal",
+        "nogo",
+        "synth",
+        "compile",
+        "oracle",
+        "leaderboard",
+        "census",
+        "unknown",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    const NUMBERED_PREFIXES: [&str; 9] = [
+        "holdout", "round", "bench", "combo", "cand", "hold", "run", "test", "probe",
+    ];
+    for prefix in NUMBERED_PREFIXES {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            if matches!(prefix, "test" | "probe") && rest.is_empty() {
+                return true;
+            }
+            if is_digits_plus_optional_letter(rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_digits_plus_optional_letter(rest: &str) -> bool {
+    let chars: Vec<char> = rest.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let digit_end = chars
+        .iter()
+        .position(|ch| !ch.is_ascii_digit())
+        .unwrap_or(chars.len());
+    if digit_end == 0 {
+        return false;
+    }
+    digit_end == chars.len() || (digit_end + 1 == chars.len() && chars[digit_end].is_alphabetic())
+}
+
+/// Parse a `LedgerRecord` JSON payload with field-path diagnostics on errors.
+pub fn parse_ledger_record_json(raw: &str) -> Result<LedgerRecord, String> {
+    parse_json_with_field_diagnostics(raw, "ledger record")
+}
+
+/// Deserialize a JSON string into `T`, enriching failures with the exact
+/// offending field path when possible.
+pub fn parse_json_with_field_diagnostics<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    kind: &str,
+) -> Result<T, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("invalid {kind} JSON: {error}"))?;
+    serde_json::from_value(value.clone()).map_err(|error| {
+        let hints = collect_ledger_field_hints(&value);
+        if hints.is_empty() {
+            format!("parse {kind}: {error}")
+        } else {
+            format!("parse {kind}: {} (serde: {error})", hints.join("; "))
+        }
+    })
+}
+
+fn collect_ledger_field_hints(value: &serde_json::Value) -> Vec<String> {
+    let mut hints = Vec::new();
+    let Some(obj) = value.as_object() else {
+        hints.push(format!(
+            "root: expected JSON object, got {}",
+            json_type(value)
+        ));
+        return hints;
+    };
+    for req in ["candidate_id", "task_id", "world_id", "name"] {
+        match obj.get(req) {
+            None => hints.push(format!("missing required field '{req}'")),
+            Some(v) if !v.is_string() => hints.push(format!(
+                "field '{req}': expected string, got {}",
+                json_type(v)
+            )),
+            _ => {}
+        }
+    }
+    match obj.get("round") {
+        None => hints.push("missing required field 'round'".to_string()),
+        Some(v) if !v.is_u64() => hints.push(format!(
+            "field 'round': expected non-negative integer, got {}",
+            json_type(v)
+        )),
+        _ => {}
+    }
+    for (field, expected) in [
+        ("schema_version", "u64"),
+        ("ordinal", "u64"),
+        ("submitted", "bool"),
+        ("rejected", "bool"),
+        ("fail_class", "string"),
+        ("origin", "string"),
+        ("source", "opt_string"),
+        ("artifact_hash", "opt_string"),
+        ("parent_id", "opt_string"),
+        ("route_family_id", "opt_string"),
+    ] {
+        if let Some(v) = obj.get(field) {
+            if let Some(msg) = check_field_type(field, v, expected) {
+                hints.push(msg);
+            }
+        }
+    }
+    if let Some(mech) = obj.get("mechanism") {
+        if !mech.is_null() && !mech.is_object() {
+            hints.push(format!(
+                "field 'mechanism': expected object or null, got {}",
+                json_type(mech)
+            ));
+        } else if let Some(mobj) = mech.as_object() {
+            for sfield in [
+                "signature",
+                "description",
+                "intervention_point",
+                "causal_chain",
+                "core_operator",
+                "target_bottleneck",
+            ] {
+                if let Some(v) = mobj.get(sfield) {
+                    if let Some(msg) =
+                        check_field_type(&format!("mechanism.{sfield}"), v, "opt_string")
+                    {
+                        hints.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(evals) = obj.get("evaluations") {
+        if !evals.is_null() && !evals.is_array() {
+            hints.push(format!(
+                "field 'evaluations': expected array or null, got {}",
+                json_type(evals)
+            ));
+        } else if let Some(arr) = evals.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                let prefix = format!("evaluations[{idx}]");
+                let Some(eobj) = item.as_object() else {
+                    hints.push(format!(
+                        "field '{prefix}': expected object, got {}",
+                        json_type(item)
+                    ));
+                    continue;
+                };
+                match eobj.get("id") {
+                    None => hints.push(format!("missing required field '{prefix}.id'")),
+                    Some(v) if !v.is_string() => hints.push(format!(
+                        "field '{prefix}.id': expected string, got {}",
+                        json_type(v)
+                    )),
+                    _ => {}
+                }
+                for nfield in [
+                    "delta",
+                    "value",
+                    "baseline_value",
+                    "wall_seconds",
+                    "gpu_seconds",
+                ] {
+                    if let Some(v) = eobj.get(nfield) {
+                        if !v.is_null() && !v.is_number() {
+                            hints.push(format!(
+                                "field '{prefix}.{nfield}': expected number or null, got {}",
+                                json_type(v)
+                            ));
+                        }
+                    }
+                }
+                if let Some(v) = eobj.get("cost_units") {
+                    if !v.is_null() && !v.is_number() {
+                        hints.push(format!(
+                            "field '{prefix}.cost_units': expected number or null, got {}",
+                            json_type(v)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    hints
+}
+
+fn check_field_type(path: &str, value: &serde_json::Value, expected: &str) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let ok = match expected {
+        "u64" => value.is_u64(),
+        "bool" => value.is_boolean(),
+        "string" | "opt_string" => value.is_string(),
+        _ => true,
+    };
+    if ok {
+        None
+    } else {
+        let label = if expected == "opt_string" {
+            "string or null"
+        } else {
+            expected
+        };
+        Some(format!(
+            "field '{path}': expected {label}, got {}",
+            json_type(value)
+        ))
+    }
+}
+
+fn json_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Deserialize explicit JSON `null` as `T::default()` while keeping normal
+/// deserialization for non-null values.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_schema_version<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u8>::deserialize(deserializer)?.unwrap_or(CURRENT_SCHEMA_VERSION))
+}
+
+fn deserialize_null_fail_class<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_fail_class))
+}
+
+fn deserialize_null_metric_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_metric_name))
+}
+
+fn deserialize_null_cost<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or_else(default_cost))
 }
 
 /// Match CJK unified ideographs and common extension blocks.
@@ -559,5 +923,63 @@ mod tests {
             jaccard > 0.4,
             "expected CJK bigram Jaccard > 0.4, got {jaccard:.3} ({left:?} vs {right:?})"
         );
+    }
+
+    #[test]
+    fn deserializes_null_optional_default_fields() {
+        let raw = r#"{
+            "schema_version": null,
+            "candidate_id": "c1",
+            "task_id": "t1",
+            "world_id": "w1",
+            "round": 1,
+            "ordinal": null,
+            "name": "cand-a",
+            "origin": null,
+            "submitted": null,
+            "rejected": null,
+            "fail_class": null,
+            "mechanism": {"signature": "sig", "tags": null, "assumptions": null, "provenance": null},
+            "evaluations": [{"id": "e0", "metric_name": null, "delta": 1.5, "cost_units": null}]
+        }"#;
+        let record = parse_ledger_record_json(raw).expect("null defaults should deserialize");
+        assert_eq!(record.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(record.fail_class, "unknown");
+        assert_eq!(record.evaluations[0].metric_name, "gain_pct");
+        assert_eq!(record.evaluations[0].cost_units, 1.0);
+        assert!(record.validate().is_ok());
+    }
+
+    #[test]
+    fn field_diagnostics_reports_exact_field_path() {
+        let raw = r#"{
+            "candidate_id": "c1",
+            "task_id": "t1",
+            "world_id": "w1",
+            "round": 1,
+            "name": "cand-a",
+            "fail_class": 123,
+            "evaluations": [{"id": "e0", "delta": "bad"}]
+        }"#;
+        let err = parse_ledger_record_json(raw).unwrap_err();
+        assert!(err.contains("field 'fail_class'"), "err={err}");
+        assert!(err.contains("field 'evaluations[0].delta'"), "err={err}");
+    }
+
+    #[test]
+    fn camel_case_tokens_and_placeholder_detection() {
+        let a = identifier_tokens("seenBA");
+        let b = identifier_tokens("seenBACache");
+        assert!(a.contains("seen") && a.contains("ba"), "a={a:?}");
+        assert!(
+            b.contains("seen") && b.contains("ba") && b.contains("cache"),
+            "b={b:?}"
+        );
+        assert!(is_generic_placeholder_name("cand1"));
+        assert!(is_generic_placeholder_name("bench81b"));
+        assert!(is_generic_placeholder_name("grade-local"));
+        assert!(is_generic_placeholder_name("NO-GO"));
+        assert!(!is_generic_placeholder_name("paged-block-table"));
+        assert!(!is_generic_placeholder_name("seenBA"));
     }
 }

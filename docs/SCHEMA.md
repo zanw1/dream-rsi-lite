@@ -96,6 +96,16 @@
 2. 否则如果同一评估内同时有 `value` 与 `baseline_value`，使用二者差值；
 3. 否则视为缺失，不做推断。
 
+## 最小可 `append` 记录与 `null` 容错
+
+`dream-rsi template --profile minimal` 可生成最小可用记录。所有带默认值的非 `Option` 字段在显式传入 `null` 时等价于默认值（不会触发 `invalid type: null`）：
+
+- `schema_version` → `2`、`ordinal` → `0`、`origin` → `"unknown"`、`submitted` / `rejected` → `false`、`fail_class` → `"unknown"`；
+- `evaluations[].metric_name` → `"gain_pct"`、`evaluations[].cost_units` → `1.0`；
+- `mechanism.tags` / `mechanism.assumptions` / `migration_notes` → `[]`、`mechanism.provenance` → `"unknown"`。
+
+推荐 `fail_class` 枚举：`adopted_candidate`、`weak_underexplored`、`fixable`、`hard_unrecoverable`、`repeated_hopeless`、`unknown`。
+
 ## 不变量
 
 - `candidate_id` 在账本中必须唯一；

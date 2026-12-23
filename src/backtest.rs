@@ -293,6 +293,8 @@ pub(crate) fn split_worlds_chronologically(
     let mut train_worlds = 0;
     let mut test_worlds = 0;
     let mut warnings = Vec::new();
+    let mut missing_day_tasks = Vec::new();
+    let mut single_world_tasks = Vec::new();
     for (task_id, worlds) in by_task {
         let mut ordered: Vec<(WorldOrder, String, Vec<LedgerRecord>)> = worlds
             .into_iter()
@@ -300,14 +302,10 @@ pub(crate) fn split_worlds_chronologically(
             .collect();
         ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         if ordered.iter().any(|(order, _, _)| order.missing_day) {
-            warnings.push(format!(
-                "task `{task_id}` has worlds without day_index; chronological order falls back to round and world_id"
-            ));
+            missing_day_tasks.push(task_id.clone());
         }
         if ordered.len() == 1 {
-            warnings.push(format!(
-                "task `{task_id}` has only one world; it is excluded from test holdout"
-            ));
+            single_world_tasks.push(task_id.clone());
             train.extend(ordered.remove(0).2);
             train_worlds += 1;
             continue;
@@ -325,7 +323,34 @@ pub(crate) fn split_worlds_chronologically(
             }
         }
     }
+    if !missing_day_tasks.is_empty() {
+        let sample = format_task_sample(&missing_day_tasks);
+        warnings.push(format!(
+            "{} task(s) lack day_index ({sample}); chronological order falls back to round and world_id",
+            missing_day_tasks.len()
+        ));
+    }
+    if !single_world_tasks.is_empty() {
+        let sample = format_task_sample(&single_world_tasks);
+        warnings.push(format!(
+            "{} task(s) have only one world ({sample}); excluded from test holdout",
+            single_world_tasks.len()
+        ));
+    }
     (train, test, train_worlds, test_worlds, warnings)
+}
+
+fn format_task_sample(tasks: &[String]) -> String {
+    const LIMIT: usize = 5;
+    if tasks.len() <= LIMIT {
+        tasks.join(", ")
+    } else {
+        format!(
+            "{}, +{} more",
+            tasks[..LIMIT].join(", "),
+            tasks.len() - LIMIT
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

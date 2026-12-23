@@ -20,11 +20,11 @@
 
 | 痛点 | 工具中的职责边界 | 对应命令 |
 |---|---|---|
-| 每轮重读 `rounds.md` 全文 | 确定性、有硬字节上限、零处方偏置的四区状态包 + 按需证据回查 | `brief` / `show` |
-| 重复提出相同或近重复路线 | 确定性内容/签名硬拒 + 中英文（CJK 2-gram）近重复复核审查 | `admit` / `dedup` |
-| 探针反复复测噪声带 | 配对噪声标定 + 精确 Student-t Bonferroni 序贯裁决（到上限强制 `park`） | `calibrate` / `triage` |
-| 盲目早停漏掉高价值候选 | 候选级严格漏检守门 + prefix-only 回放 + 参数化策略离线寻优与下轮规划 | `replay` / `dream` / `backtest` |
-| 跨天基准静默漂移与账本损坏 | 冻结基线漂移检测 + SHA-256 记录链追加与全量校验 | `drift` / `append` / `validate` / `audit` |
+| 每轮重读 `rounds.md` 全文 | 确定性、有硬字节上限、零处方偏置的四区状态包（含全量紧凑淘汰签名）+ 按需证据回查 | `brief` / `show` |
+| 重复提出相同或近重复路线 | 显式/`legacy_name` 精确碰撞拦截 + 多通道相似度（词法、描述重叠、驼峰改名、CJK 2-gram）与 Top-3 可解释输出 | `admit` / `dedup` |
+| 探针反复复测噪声带 | 配对噪声标定（含低置信代理降级）+ 精确 Student-t Bonferroni 序贯裁决（到上限强制 `park`） | `calibrate` / `triage` |
+| 盲目早停漏掉高价值候选 | 候选级严格漏检守门 + prefix-only 回放 + 参数化策略寻优、协议差异提示与 `[ADVISORY]` 水印 | `replay` / `dream` / `backtest` |
+| 断账、漂移与记账摩擦 | 分场新鲜度审计、`REPORT.md` 草案补录、最小模板、`null` 容错、字段路径报错与 SHA-256 记录链 | `audit` / `backfill` / `template` / `append` / `drift` |
 
 ---
 
@@ -132,15 +132,44 @@ $BIN drift "$LEDGER" --noise-model /tmp/noise.json
 $BIN import /path/to/attempts.jsonl --output ledger.v2.jsonl
 $BIN audit ledger.v2.jsonl
 
-# 每轮开始：仅将有界 brief 喂给 pi
-$BIN brief ledger.v2.jsonl --task my-task --max-families 12 --max-retired 8 --max-bytes 12000 --noise-model noise.json
+# 每轮开始：仅将有界 brief 喂给 pi（含全量紧凑淘汰签名与 best 新鲜度）
+$BIN brief ledger.v2.jsonl --task my-task --max-families 12 --max-retired 8 --max-retired-signatures 120 --max-bytes 12000 --noise-model noise.json
 
-# 跑前准入：exit 0=allow, exit 3=review, exit 2=reject
-$BIN admit ledger.v2.jsonl candidate.json --near-threshold 0.85 --output admission.json
+# 生成最小 / 推荐 / admit 准入 JSON 模板
+$BIN template --profile minimal --task my-task --world-id world-day-1 --round 1 > candidate.json
 
-# 评测完成后追加（校验父关系、唯一 ID、hash 链并 fsync）
+# 跑前准入：默认 near_threshold=0.65；exit 0=allow, exit 3=review, exit 2=reject
+$BIN admit ledger.v2.jsonl candidate.json --quiet --output admission.json
+
+# 评测完成后追加（容忍缺省字段与 null，错误带精确字段路径，校验 hash 链并 fsync）
 $BIN append ledger.v2.jsonl evaluated-record.json --actor pi --recorded-at 2026-12-23T09:00:00Z
+
+# 断账时从历史 REPORT.md 生成待审阅的 v2 草案记录（自动跳过已入账轮次）
+$BIN backfill /path/to/variants --task my-task --ledger ledger.v2.jsonl --output drafts.jsonl
 ```
+
+---
+
+## 最小可 `append` 记录与 `null` 容错
+
+`append` 与 `admit` 共用同一套带字段路径诊断的反序列化与 `null` 容错逻辑：缺省或显式为 `null` 的非空默认字段（如 `fail_class`、`origin`、`ordinal`、`submitted`、`rejected`、`cost_units`、`metric_name`、`tags`、`assumptions`、`migration_notes`）会自动回落到默认值；类型不匹配时报错直接给出字段路径（例如 `field 'evaluations[0].delta': expected number or null, got string`）。
+
+最小可用记录示例（亦可直接运行 `dream-rsi template --profile minimal` 生成）：
+
+```json
+{
+  "schema_version": 2,
+  "candidate_id": "my-task-r1-cand1",
+  "task_id": "my-task",
+  "world_id": "world-day-1",
+  "round": 1,
+  "name": "replace-with-mechanism-name",
+  "evaluations": [{ "id": "my-task-r1-cand1:e0", "delta": null }],
+  "fail_class": null
+}
+```
+
+推荐 `fail_class` 取值：`adopted_candidate`、`weak_underexplored`、`fixable`、`hard_unrecoverable`、`repeated_hopeless`、`unknown`。
 
 ---
 
@@ -149,21 +178,30 @@ $BIN append ledger.v2.jsonl evaluated-record.json --actor pi --recorded-at 2026-
 | 子命令 | 作用 | 关键选项 |
 |---|---|---|
 | `import <in> -o <out>` | 将旧版平表或未加链 JSONL 转换为带 SHA-256 链的 v2 账本 | `-o/--output` |
-| `append <ledger> <record>` | 校验不变量并原子追加单条已完成评估记录（`fsync`） | `--actor`、`--recorded-at` |
+| `append <ledger> <record>` | 校验不变量并原子追加单条记录（容忍 `null` 默认字段，错报字段路径，`fsync`） | `--actor`、`--recorded-at` |
+| `template` | 输出 `minimal` / `recommended` / `intake` JSON 模板 | `--profile`、`--task`、`--world-id`、`--round` |
+| `backfill <dir>` | 扫描 `round*/REPORT.md` 生成未入账轮次的 v2 草案 JSONL | `--task`、`--world-id`、`--ledger`、`--from-round`、`-o/--output`、`--json` |
 | `validate <ledger>` | 校验 schema v2、父子血缘与 SHA-256 连续链 | — |
-| `audit <ledger>` | 审计缺失增益、缺轮、重复度、复测与血缘覆盖率 | `--min-gain`、`--json` |
-| `brief <ledger>` | 渲染四区纯事实有界状态包（无语义推荐偏置） | `--task`、`--max-families`、`--max-retired`、`--max-confirmations`、`--max-bytes`、`--noise-model`、`--json` |
+| `audit <ledger>` | 审计缺失增益、缺轮、分场新鲜度、重复度、复测与血缘覆盖率 | `--min-gain`、`--expected-latest-round`、`--json` |
+| `brief <ledger>` | 渲染四区纯事实有界状态包（含全量紧凑淘汰签名与 `best` 新鲜度） | `--task`、`--max-families`、`--max-retired`、`--max-retired-signatures`、`--max-confirmations`、`--max-bytes`、`--noise-model`、`--json` |
 | `show <ledger>` | 返回指定候选的父节点、直接子节点与全部原始 evaluation | `--candidate-id`、`--json` |
-| `admit <ledger> <cand>` | 跑前硬门：schema、父关系、内容 hash、签名与近重复审查 | `--near-threshold`、`--strict-near`、`--output`、`--json` |
-| `dedup <ledger>` | 离线检查精确签名组与中英文高相似复核对 | `--threshold`、`--json` |
-| `calibrate <ledger>` | 由同一代码的配对重复评估标定噪声模型（`noise.json`） | `--candidate-id`、`-o/--output` |
-| `triage <ledger>` | 序贯噪声带裁决：`promote` / `confirm` / `repair` / `park` / `reject` / `needs_calibration` / `unknown` / `already_submitted` | `--task`、`--candidate-id`、`--min-gain`、`--max-confirmations`、`--noise-model`、`--json` |
+| `admit <ledger> <cand>` | 跑前硬门：显式/`legacy_name` 精确碰撞、多通道改名/描述/CJK 近重复与 Top-3 展示 | `--near-threshold`（默认 `0.65`）、`--strict-near`、`--quiet`、`--output`、`--json` |
+| `dedup <ledger>` | 离线检查精确签名组（区分有意义机制与占位名）及近重复复核对 | `--threshold`、`--json` |
+| `calibrate <ledger>` | 由配对重复评估标定噪声模型，或显式降级为低置信代理估计 | `--candidate-id`、`--task`、`--fallback-repeated-probes`、`--fallback-task-band`、`-o/--output` |
+| `triage <ledger>` | 序贯噪声带裁决（高增益不误标 `repair`，带触发字段与锚点 ID） | `--task`、`--candidate-id`、`--min-gain`、`--max-confirmations`、`--noise-model`、`--json` |
 | `replay <ledger>` | 运行 5 个内置 prefix-only 策略基线并检查候选级漏检 | `--min-gain`、`--workers`、`--parallelism-penalty`、`--max-confirmations`、`--cost-config`、`--noise-model`、`--json` |
-| `dream <ledger>` | 12 组参数化策略网格离线寻优，含时序 holdout、置换 p 值与下轮规划 | `--task`、`--train-fraction`、`--permutations`、`--seed`、`--fallback-width`、`--hard-max-width`、`--cost-config`、`--noise-model`、`-o/--output`、`--json` |
-| `backtest <ledger>` | 时序留出选优 + world 内标签置换与 Holm 多重校正负控制 | `--train-fraction`、`--permutations`、`--seed`、`--cost-config`、`--noise-model`、`--json` |
-| `drift <ledger>` | 比较同一 `artifact_hash`/显式机制早晚测量，检测环境漂移 | `--noise-model`、`--json` |
+| `dream <ledger>` | 12 组参数化策略网格寻优（含参数图例、`[ADVISORY]` 水印与协议差异提示） | `--task`、`--train-fraction`、`--permutations`、`--seed`、`--fallback-width`、`--hard-max-width`、`--protocol-widen-min`、`--cost-config`、`--noise-model`、`-o/--output`、`--json` |
+| `backtest <ledger>` | 时序留出选优 + world 内标签置换与 Holm 多重校正负控制（同类警告聚合） | `--train-fraction`、`--permutations`、`--seed`、`--cost-config`、`--noise-model`、`--json` |
+| `drift <ledger>` | 比较同一 `artifact_hash`/显式机制早晚测量，检测环境漂移 | `--noise-model`、`--strict`、`--json` |
 
-`admit` 退出码约定：`0` = `allow`，`3` = `review`（需人工/独立裁决），`2` = `reject`（确定性冲突或启用 `--strict-near`）。
+### 退出码约定
+
+| 退出码 | 含义 |
+|---:|---|
+| `0` | 正常完成；`admit` 为 `allow` |
+| `1` | 参数/文件/schema/hash 链校验错误；`show` 未找到候选；`calibrate` 无可标定数据；`drift --strict` 无任何可判组（`Stable` / `DriftDetected`） |
+| `2` | `admit` 判定为 `reject`（确定性冲突，或 `--strict-near` 下命中近重复 / `legacy_name` 精确碰撞） |
+| `3` | `admit` 判定为 `review`（命中 `legacy_name` 精确碰撞或多通道近重复，需人工/独立裁决） |
 
 ---
 
@@ -185,9 +223,13 @@ $BIN append ledger.v2.jsonl evaluated-record.json --actor pi --recorded-at 2026-
 
 - `cap-2` 与 `early-stop` 均漏掉被部分截断的已提交候选 `cand94pread@r94[jsonl-groupby]`；旧版仅统计整轮跳过，因而误报“零漏检”。
 - `backtest`（`permutations=200, seed=42`）：因每场仅 1 个未版本化 world，`train=13 / test=0`，时序 holdout 不可用；各非 `fixed` 策略相对 `fixed` 的置换检验 Holm 校正均不显著（`cap-2`: `p_raw=0.0597, p_holm=0.2388`；`adaptive-point`: `p_raw=0.3383, p_holm=0.6766`；`early-stop`: `p_raw=0.0647, p_holm=0.2388`）。
-- `dream`（`permutations=200, seed=42`）：明确降级为 `in_sample_only`，按提交守门淘汰了得分更高但漏检的 `n2-rn-c2-cd0`（`0.2273, fail`），选中 `n2-rn-c3-cd0`（`train=0.2136, 564 probes, pass, p_val=0.3234`），并显式发出样本内诊断与不显著警告。
-- `triage --task jsonl-groupby`：正确将全部 85 条单样本候选标记为 `needs_calibration`（2 条 `unknown`、1 条 `already_submitted`），不编造确认结论。
-- `brief` 正确识别 `subset-sum` 高达 `34.5%` 的重复签名率，并在 `jsonl-groupby` / `subset-sum` 上为处于 `rejected` 状态的最高分记录标注 `[rejected]` 且展示淘汰族索引。
+- `dream`（`permutations=200, seed=42`）：明确降级为 `in_sample_only`，按提交守门淘汰了得分更高但漏检的 `n2-rn-c2-cd0`（`0.2273, fail`），选中 `n2-rn-c3-cd0`（`train=0.2136, 564 probes, pass`；展开参数与图例直接打印在输出中），并对所有未达 `chronological_holdout + p<=0.05` 的下轮计划打上 `[ADVISORY / 仅供参考]` 水印与默认协议差异提示。
+- `admit` 对抗复测：精确碰撞旧版 `legacy_name` 签名 `holdout77` 默认返回 `Review`（`exit 3`）、`--strict-near` 下返回 `Reject`（`exit 2`）；改名 `seenBACache` 命中 `0.833 [identifier_rename] seenBA [rejected]` 返回 `Review`（`exit 3`）；放行候选（如 `bit2-expansion-v2`）仍输出 Top-3 最相似候选与分数，并将常态的 `artifact_hash_missing` 降为 `info`（可用 `--quiet` 隐藏）。
+- `calibrate` 降级实测：无参数跑在无复测旧账上明确提示 `candidates_with_replicates=0` 并给出补数据与降级指令；启用 `--fallback-repeated-probes --task grid-path` 估算得 `low_confidence_proxy` 噪声（`n=4, stdev=0.1732, noise_band=0.5512`），可驱动 `adaptive-cautious`（`score=0.1495, probes=591, pass`）并全程携带低置信告警。
+- `dedup`：25 组精确组被拆分为 **3 组有意义机制**（`rbitphase`、`seenba`、`get`）与 **22 组低置信占位名**（`cand1..5`、`bench1..3`、`bench41/81`、`gradelocal`、`nogo`）。
+- `triage --task maze-path`：高增益 `bench81c`（`+23.4`）不再被误标为 `repair`（改为 `needs_calibration`，附注 `fail_class=fixable`）；真正低增益的 `bench81b`（`-6.4`）标为 `repair` 并指出触发字段与锚点 ID。
+- `audit --expected-latest-round 120`：逐场列出新鲜度与滞后轮数，准确 flags `jsonl-groupby` 断账在 r116（缺 4 轮）。
+- `brief --task grid-path`：输出 `retired signatures (97/97)` 全量紧凑封口签名、标注 `holdout77` 为 `r77 (43 rounds behind latest r120)`，并明示 `0 submitted labels` 导致守门不可评估。
 
 ### 实验 B：自带多世界噪声合成基准（`examples/multi_world_noisy_ledger.jsonl`）
 
