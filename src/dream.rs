@@ -2,10 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backtest::{permute_outcomes, split_worlds_chronologically};
+use crate::archive::SndrDiagnostic;
+use crate::backtest::{
+    compute_sndr_diagnostic, permutation_mode_for_records, permute_outcomes_within_round,
+    split_worlds_chronologically,
+};
 use crate::chain::ledger_digest;
 use crate::model::{stable_id, LedgerRecord};
-use crate::replay::{evaluate_parametric_worlds, group_worlds, ParametricPolicy, ReplayConfig};
+use crate::replay::{
+    evaluate_parametric_worlds, group_worlds, prequential_gain_per_cost_z_parametric,
+    ParametricPolicy, ReplayConfig,
+};
 use crate::stats::{classify_evidence_sequential, NoiseModel};
 use crate::triage::analyze_triage;
 
@@ -73,6 +80,12 @@ pub struct DreamReport {
     pub selected_policy: ParametricPolicy,
     pub candidates: Vec<DreamCandidateResult>,
     pub next_round_plans: Vec<NextRoundPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prequential_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permutation_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sndr_diagnostic: Option<SndrDiagnostic>,
     pub warnings: Vec<String>,
 }
 
@@ -320,6 +333,14 @@ pub fn run_dream(
         })
         .collect();
 
+    let permutation_mode = permutation_mode_for_records(&filtered);
+    let prequential_z = if validation_mode == "chronological_holdout" {
+        prequential_gain_per_cost_z_parametric(&test_grouped, &selected_policy, replay)
+    } else {
+        prequential_gain_per_cost_z_parametric(&full_grouped, &selected_policy, replay)
+    };
+    let sndr_diagnostic = compute_sndr_diagnostic(&filtered, replay, config.seed);
+
     let analysis_id = stable_id(
         "dream",
         &[
@@ -341,6 +362,9 @@ pub fn run_dream(
         selected_policy,
         candidates,
         next_round_plans,
+        prequential_z,
+        permutation_mode,
+        sndr_diagnostic,
         warnings,
     }
 }
@@ -361,7 +385,8 @@ fn selected_permutation_pvalue(
     let mut extreme = 0usize;
     let mut valid = 0usize;
     for iteration in 0..permutations {
-        let mutated = permute_outcomes(records, seed.wrapping_add(iteration as u64 + 1));
+        let mutated =
+            permute_outcomes_within_round(records, seed.wrapping_add(iteration as u64 + 1));
         let grouped = group_worlds(&mutated);
         let Some(sel) = evaluate_parametric_worlds(selected, &grouped, replay).score else {
             continue;
@@ -628,5 +653,47 @@ mod tests {
             .candidates
             .iter()
             .all(|item| item.test_score.is_some()));
+        assert_eq!(report.permutation_mode.as_deref(), Some("rolling_block_4"));
+        assert!(report.prequential_z.is_some());
+        assert!(report.sndr_diagnostic.is_none());
+    }
+
+    #[test]
+    fn dream_populates_sndr_diagnostic_when_selection_propensity_is_logged() {
+        let mut records = Vec::new();
+        for i in 1..=20u32 {
+            let mut rec = world_record(
+                &format!("p-{i}"),
+                "w1",
+                1,
+                i,
+                0,
+                if i == 1 {
+                    6.0
+                } else {
+                    1.0 + (i % 3) as f64 * 0.5
+                },
+                i == 1,
+            );
+            rec.selection_propensity = Some(0.5);
+            if i > 1 {
+                rec.parent_id = Some("p-1".to_string());
+            }
+            records.push(rec);
+        }
+        let report = run_dream(
+            &records,
+            None,
+            &ReplayConfig::default(),
+            &DreamConfig {
+                permutations: 10,
+                ..DreamConfig::default()
+            },
+        );
+        let sndr = report
+            .sndr_diagnostic
+            .expect("sndr_diagnostic must be populated when selection_propensity is present");
+        assert_eq!(sndr.logged_samples, 20);
+        assert_eq!(sndr.scope_label, crate::archive::SNDR_SCOPE_LABEL);
     }
 }

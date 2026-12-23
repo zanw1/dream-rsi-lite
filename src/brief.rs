@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::ledger_digest;
 use crate::dedup::analyze_dedup;
-use crate::model::{LedgerRecord, MechanismRecord};
+use crate::model::{LedgerRecord, MechanismRecord, Origin};
 use crate::stats::{classify_evidence_sequential, EvidenceState, NoiseModel};
 use crate::triage::{analyze_triage, TriageAction};
 
@@ -35,6 +35,33 @@ pub struct TaskBrief {
     pub retired_index: Vec<RetiredFamilyBrief>,
     pub retired_signatures_compact: Vec<String>,
     pub exact_duplicate_groups: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intervention_touches: Vec<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_parent: Option<CandidateBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Origin>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub anti_anchor: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_siblings: Vec<FailedSiblingBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspiration_candidate: Option<CandidateBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_min_gain: Option<f64>,
+}
+
+/// Factual summary of one direct failed sibling child of an assigned parent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FailedSiblingBrief {
+    pub candidate_id: String,
+    pub name: String,
+    pub round: u32,
+    pub mean_delta: Option<f64>,
+    pub fail_class: String,
+    pub mechanism_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -98,18 +125,52 @@ pub struct BriefOptions<'a> {
     pub noise: Option<&'a NoiseModel>,
 }
 
+/// Role-scoped, anti-anchored state packet options extending `BriefOptions`.
+#[derive(Clone, Debug)]
+pub struct ScopedBriefOptions<'a> {
+    pub base: BriefOptions<'a>,
+    pub parent_id: Option<&'a str>,
+    pub role: Option<Origin>,
+    pub inspiration_id: Option<&'a str>,
+    pub anti_anchor: bool,
+}
+
 /// Build a bounded, factual, noise-aware state packet without prescriptive
 /// semantic guidance so exploration diversity is preserved.
 pub fn build_brief(records: &[LedgerRecord], options: &BriefOptions<'_>) -> Brief {
+    build_scoped_brief(
+        records,
+        &ScopedBriefOptions {
+            base: options.clone(),
+            parent_id: None,
+            role: None,
+            inspiration_id: None,
+            anti_anchor: false,
+        },
+    )
+}
+
+/// Build a role-scoped, anti-anchored state packet when `anti_anchor`,
+/// `parent_id`, or `role` is specified; otherwise emit the legacy brief format.
+pub fn build_scoped_brief(records: &[LedgerRecord], options: &ScopedBriefOptions<'_>) -> Brief {
     let BriefOptions {
         task_filter,
         max_families,
         max_retired,
-        max_retired_signatures,
+        max_retired_signatures: requested_max_retired_signatures,
         min_gain,
         max_confirmations,
         noise,
-    } = *options;
+    } = options.base;
+    let is_scoped = options.anti_anchor || options.parent_id.is_some() || options.role.is_some();
+    let max_retired_signatures = if is_scoped {
+        0
+    } else {
+        requested_max_retired_signatures
+    };
+    let is_explore_role = is_scoped
+        && (options.role == Some(Origin::New)
+            || (options.role.is_none() && options.parent_id.is_none()));
     let planned_looks = max_confirmations.saturating_add(1).max(1);
     let dedup = analyze_dedup(records, 0.85);
     let ledger_digest = ledger_digest(records).unwrap_or_else(|_| "unavailable".to_string());
@@ -303,6 +364,9 @@ pub fn build_brief(records: &[LedgerRecord], options: &BriefOptions<'_>) -> Brie
                 .then_with(|| left.family_id.cmp(&right.family_id))
         });
         for entry in &retired_by_recent {
+            if retired_signatures_compact.len() >= max_retired_signatures {
+                break;
+            }
             let label = entry
                 .mechanism_summary
                 .as_deref()
@@ -311,15 +375,61 @@ pub fn build_brief(records: &[LedgerRecord], options: &BriefOptions<'_>) -> Brie
             if seen_sigs.insert(label.to_lowercase()) {
                 retired_signatures_compact.push(label);
             }
-            if retired_signatures_compact.len() >= max_retired_signatures {
-                break;
+        }
+        let retired_families_hidden = if is_explore_role {
+            retired_index.clear();
+            retired_families
+        } else {
+            let hidden = retired_families.saturating_sub(max_retired);
+            if hidden > 0 {
+                truncated = true;
+                retired_index.truncate(max_retired);
             }
-        }
-        let retired_families_hidden = retired_families.saturating_sub(max_retired);
-        if retired_families_hidden > 0 {
-            truncated = true;
-            retired_index.truncate(max_retired);
-        }
+            hidden
+        };
+
+        let intervention_touches = if is_scoped {
+            compute_intervention_touches(&task_records)
+        } else {
+            Vec::new()
+        };
+        let scoped_parent = options.parent_id.and_then(|pid| {
+            task_records
+                .iter()
+                .find(|record| record.candidate_id == pid)
+                .map(|record| {
+                    candidate_brief_allow_empty(
+                        record,
+                        latest_round,
+                        min_gain,
+                        planned_looks,
+                        noise,
+                    )
+                })
+        });
+        let inspiration_candidate = options.inspiration_id.and_then(|iid| {
+            task_records
+                .iter()
+                .find(|record| record.candidate_id == iid)
+                .map(|record| {
+                    candidate_brief_allow_empty(
+                        record,
+                        latest_round,
+                        min_gain,
+                        planned_looks,
+                        noise,
+                    )
+                })
+        });
+        let failed_siblings = match options.parent_id {
+            Some(pid) if is_scoped => collect_failed_siblings(
+                &task_records,
+                pid,
+                scoped_parent.as_ref().map(|p| p.mean_delta),
+                options.role,
+            ),
+            _ => Vec::new(),
+        };
 
         let exact_duplicate_groups = dedup
             .exact_groups
@@ -343,6 +453,13 @@ pub fn build_brief(records: &[LedgerRecord], options: &BriefOptions<'_>) -> Brie
             retired_index,
             retired_signatures_compact,
             exact_duplicate_groups,
+            intervention_touches,
+            scoped_parent,
+            role: options.role,
+            anti_anchor: is_scoped,
+            failed_siblings,
+            inspiration_candidate,
+            target_min_gain: is_scoped.then_some(min_gain),
         });
     }
 
@@ -409,6 +526,120 @@ fn candidate_brief(
         submitted: record.submitted,
         rejected: record.rejected,
     })
+}
+
+/// Summarize an explicitly requested parent or inspiration even if it lacks numeric deltas.
+fn candidate_brief_allow_empty(
+    record: &LedgerRecord,
+    latest_round: u32,
+    min_gain: f64,
+    planned_looks: usize,
+    noise: Option<&NoiseModel>,
+) -> CandidateBrief {
+    candidate_brief(record, latest_round, min_gain, planned_looks, noise).unwrap_or_else(|| {
+        CandidateBrief {
+            candidate_id: record.candidate_id.clone(),
+            name: record.name.clone(),
+            round: record.round,
+            rounds_behind_latest: latest_round.saturating_sub(record.round),
+            samples: 0,
+            mean_delta: 0.0,
+            evidence: EvidenceState::Unknown,
+            submitted: record.submitted,
+            rejected: record.rejected,
+        }
+    })
+}
+
+/// Count factual intervention touches per `intervention_point` / `core_operator`
+/// sorted descending by touch count (zero semantic advice).
+fn compute_intervention_touches(records: &[&LedgerRecord]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for record in records {
+        let ip = record
+            .mechanism
+            .intervention_point
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let op = record
+            .mechanism
+            .core_operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match (ip, op) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => a.to_string(),
+            (Some(a), Some(b)) => format!("{a} :: {b}"),
+            (Some(a), None) => a.to_string(),
+            (None, Some(b)) => b.to_string(),
+            (None, None) => record.resolved_family(),
+        };
+        *counts.entry(label).or_default() += 1;
+    }
+    let mut touches: Vec<(String, usize)> = counts.into_iter().collect();
+    touches.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    touches
+}
+
+/// Collect at most 3 direct failed sibling children of `parent_id`.
+fn collect_failed_siblings(
+    records: &[&LedgerRecord],
+    parent_id: &str,
+    parent_mean_delta: Option<f64>,
+    role: Option<Origin>,
+) -> Vec<FailedSiblingBrief> {
+    let mut failed: Vec<(&LedgerRecord, Option<f64>)> = Vec::new();
+    for record in records {
+        if record.parent_id.as_deref() != Some(parent_id) {
+            continue;
+        }
+        let deltas = record.deltas();
+        let mean_delta =
+            (!deltas.is_empty()).then(|| deltas.iter().sum::<f64>() / deltas.len() as f64);
+        let non_improving = !record.submitted
+            && match (mean_delta, parent_mean_delta) {
+                (Some(m), Some(pm)) => m <= pm,
+                (None, _) => true,
+                _ => false,
+            };
+        let is_failed = record.rejected
+            || record.fail_class.eq_ignore_ascii_case("fixable")
+            || record.failure_genealogy.is_some()
+            || non_improving;
+        if is_failed {
+            failed.push((record, mean_delta));
+        }
+    }
+    let prefer_fixable = role == Some(Origin::Repair);
+    failed.sort_by(|(left, _), (right, _)| {
+        let left_fix = prefer_fixable && left.fail_class.eq_ignore_ascii_case("fixable");
+        let right_fix = prefer_fixable && right.fail_class.eq_ignore_ascii_case("fixable");
+        right_fix
+            .cmp(&left_fix)
+            .then_with(|| right.round.cmp(&left.round))
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
+    failed
+        .into_iter()
+        .take(3)
+        .map(|(record, mean_delta)| FailedSiblingBrief {
+            candidate_id: record.candidate_id.clone(),
+            name: record.name.clone(),
+            round: record.round,
+            mean_delta,
+            fail_class: record.fail_class.clone(),
+            mechanism_summary: summarize_mechanism(&record.mechanism),
+            failure_summary: record
+                .failure_genealogy
+                .as_ref()
+                .and_then(|g| g.summary.clone()),
+        })
+        .collect()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn classify_family_status(
@@ -526,6 +757,10 @@ pub fn render_markdown(brief: &Brief) -> String {
     ];
 
     for task in &brief.tasks {
+        if task.anti_anchor {
+            render_scoped_task_markdown(&mut lines, task);
+            continue;
+        }
         lines.push(format!("## Task `{}`", task.task_id));
         lines.push(format!(
             "- World snapshots: {}; candidates: {}; latest recorded round: {}",
@@ -676,6 +911,121 @@ pub fn render_markdown(brief: &Brief) -> String {
     lines.join("\n")
 }
 
+/// Render a role-scoped, anti-anchored Markdown section free of global retired
+/// mechanism graveyards and prescriptive semantic guidance.
+fn render_scoped_task_markdown(lines: &mut Vec<String>, task: &TaskBrief) {
+    let role_str = match task.role {
+        Some(Origin::New) => "explore",
+        Some(Origin::Refine) => "refine",
+        Some(Origin::Repair) => "repair",
+        Some(Origin::Combination) => "combination",
+        Some(Origin::Unknown) | None => {
+            if task.scoped_parent.is_some() {
+                "refine"
+            } else {
+                "explore"
+            }
+        }
+    };
+    let is_explore =
+        task.role == Some(Origin::New) || (task.role.is_none() && task.scoped_parent.is_none());
+
+    lines.push(format!("## Task `{}` [role: {role_str}]", task.task_id));
+    lines.push(format!(
+        "- World snapshots: {}; candidates: {}; latest recorded round: {}",
+        task.worlds, task.candidates, task.latest_round
+    ));
+
+    if is_explore {
+        let min_gain_text = task
+            .target_min_gain
+            .map(|g| format!(", min_gain threshold {g:.3}"))
+            .unwrap_or_default();
+        if let Some(best) = &task.best_observed {
+            lines.push(format!(
+                "- Target numeric bar: best observed mean delta {:.3} (samples {}, evidence `{}`{})",
+                best.mean_delta,
+                best.samples,
+                evidence_label(&best.evidence),
+                min_gain_text
+            ));
+        } else {
+            lines.push(format!(
+                "- Target numeric bar: no numeric deltas yet{min_gain_text}"
+            ));
+        }
+    } else if let Some(parent) = &task.scoped_parent {
+        lines.push(String::new());
+        lines.push("### Assigned Parent".to_string());
+        let rejected_tag = if parent.rejected { " [rejected]" } else { "" };
+        lines.push(format!(
+            "- `{}`{} (`{}`): round r{}, samples {}, mean delta {:.3}, evidence `{}`",
+            parent.name,
+            rejected_tag,
+            parent.candidate_id,
+            parent.round,
+            parent.samples,
+            parent.mean_delta,
+            evidence_label(&parent.evidence)
+        ));
+        if let Some(insp) = &task.inspiration_candidate {
+            lines.push(String::new());
+            lines.push("### Cross-Niche Inspiration".to_string());
+            lines.push(format!(
+                "- `{}` (`{}`): round r{}, samples {}, mean delta {:.3}, evidence `{}`",
+                insp.name,
+                insp.candidate_id,
+                insp.round,
+                insp.samples,
+                insp.mean_delta,
+                evidence_label(&insp.evidence)
+            ));
+        }
+        lines.push(String::new());
+        lines.push("### Direct Failed Siblings".to_string());
+        if task.failed_siblings.is_empty() {
+            lines.push("- none".to_string());
+        } else {
+            lines.push(
+                "| candidate_id | name | round | mean delta | fail_class | notes |".to_string(),
+            );
+            lines.push("|---|---|---:|---:|---|---|".to_string());
+            for sibling in &task.failed_siblings {
+                let note = sibling
+                    .failure_summary
+                    .as_deref()
+                    .or(sibling.mechanism_summary.as_deref())
+                    .unwrap_or("-");
+                lines.push(format!(
+                    "| `{}` | {} | {} | {} | {} | {} |",
+                    sibling.candidate_id,
+                    sibling.name,
+                    sibling.round,
+                    sibling
+                        .mean_delta
+                        .map(|v| format!("{v:.3}"))
+                        .unwrap_or_else(|| "-".to_string()),
+                    sibling.fail_class,
+                    note
+                ));
+            }
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("### Intervention Touch Counts (factual)".to_string());
+    if task.intervention_touches.is_empty() {
+        lines.push("- none".to_string());
+    } else {
+        lines.push("| intervention / operator | touches |".to_string());
+        lines.push("|---|---:|".to_string());
+        for (locus, count) in &task.intervention_touches {
+            lines.push(format!("| {locus} | {count} |"));
+        }
+    }
+    lines.push(String::new());
+}
+
 /// Map evidence variants to stable compact labels.
 fn evidence_label(evidence: &EvidenceState) -> &'static str {
     match evidence {
@@ -748,5 +1098,129 @@ mod tests {
         assert!(md.contains("Noise-Band Confirmation & Repair Queue"));
         assert!(md.contains("Retired / Saturated Mechanism Index"));
         assert!(md.contains("frequency counter fast-path"));
+        assert!(!task.anti_anchor);
+        let json_str = serde_json::to_string(&brief).unwrap();
+        assert!(!json_str.contains("intervention_touches"));
+        assert!(!json_str.contains("scoped_parent"));
+        assert!(!json_str.contains("anti_anchor"));
+    }
+
+    #[test]
+    fn anti_anchor_explore_hides_global_retired_and_emits_factual_touch_counts() {
+        let mut champ = current_test_record("champ-1", "secret-champ-operator");
+        champ.route_family_id = Some("fam-champ".to_string());
+        champ.mechanism.intervention_point = Some("kv-allocator".to_string());
+        champ.mechanism.core_operator = Some("slab-arena-fastpath".to_string());
+        champ.evaluations[0].delta = Some(7.5);
+
+        let mut retired = current_test_record("ret-1", "dead-end-idea");
+        retired.route_family_id = Some("fam-dead".to_string());
+        retired.rejected = true;
+        retired.fail_class = "weak_underexplored".to_string();
+        retired.mechanism.intervention_point = Some("kv-allocator".to_string());
+        retired.mechanism.core_operator = Some("slab-arena-fastpath".to_string());
+        retired.evaluations[0].delta = Some(-1.0);
+
+        let mut other = current_test_record("ret-2", "other-dead-idea");
+        other.route_family_id = Some("fam-other".to_string());
+        other.rejected = true;
+        other.mechanism.intervention_point = Some("scheduler".to_string());
+        other.mechanism.core_operator = Some("batch-coalesce".to_string());
+        other.evaluations[0].delta = Some(-0.5);
+
+        let brief = build_scoped_brief(
+            &[champ, retired, other],
+            &ScopedBriefOptions {
+                base: BriefOptions {
+                    task_filter: None,
+                    max_families: 12,
+                    max_retired: 8,
+                    max_retired_signatures: 120,
+                    min_gain: 3.0,
+                    max_confirmations: 2,
+                    noise: None,
+                },
+                parent_id: None,
+                role: Some(Origin::New),
+                inspiration_id: None,
+                anti_anchor: true,
+            },
+        );
+        let task = &brief.tasks[0];
+        assert!(task.anti_anchor);
+        assert!(task.retired_signatures_compact.is_empty());
+        assert!(task.retired_index.is_empty());
+        assert_eq!(task.retired_families_hidden, task.retired_families);
+        assert_eq!(
+            task.intervention_touches,
+            vec![
+                ("kv-allocator :: slab-arena-fastpath".to_string(), 2),
+                ("scheduler :: batch-coalesce".to_string(), 1),
+            ]
+        );
+
+        let md = render_markdown(&brief);
+        assert!(!md.contains("Retired / Saturated Mechanism Index"));
+        assert!(!md.contains("retired signatures"));
+        assert!(!md.contains("secret-champ-operator"));
+        assert!(md.contains("Target numeric bar: best observed mean delta 7.500"));
+        assert!(md.contains("Intervention Touch Counts (factual)"));
+        assert!(md.contains("kv-allocator :: slab-arena-fastpath | 2"));
+    }
+
+    #[test]
+    fn scoped_refine_and_repair_foreground_parent_and_cap_failed_siblings_at_three() {
+        let mut parent = current_test_record("p1", "parent-route");
+        parent.round = 1;
+        parent.mechanism.intervention_point = Some("parser".to_string());
+        parent.evaluations[0].delta = Some(5.0);
+
+        let mut records = vec![parent];
+        for i in 1..=5u32 {
+            let mut sib = current_test_record(&format!("sib-{i}"), &format!("sib-name-{i}"));
+            sib.round = 1 + i;
+            sib.parent_id = Some("p1".to_string());
+            sib.rejected = true;
+            sib.fail_class = if i == 2 {
+                "fixable".to_string()
+            } else {
+                "weak_underexplored".to_string()
+            };
+            sib.evaluations[0].delta = Some(-0.5 * i as f64);
+            records.push(sib);
+        }
+
+        let brief = build_scoped_brief(
+            &records,
+            &ScopedBriefOptions {
+                base: BriefOptions {
+                    task_filter: None,
+                    max_families: 12,
+                    max_retired: 8,
+                    max_retired_signatures: 120,
+                    min_gain: 3.0,
+                    max_confirmations: 2,
+                    noise: None,
+                },
+                parent_id: Some("p1"),
+                role: Some(Origin::Repair),
+                inspiration_id: None,
+                anti_anchor: true,
+            },
+        );
+        let task = &brief.tasks[0];
+        assert_eq!(task.scoped_parent.as_ref().unwrap().candidate_id, "p1");
+        assert_eq!(task.failed_siblings.len(), 3);
+        assert_eq!(
+            task.failed_siblings[0].candidate_id, "sib-2",
+            "repair role should prioritize fixable sibling first"
+        );
+        assert!(task.retired_signatures_compact.is_empty());
+
+        let md = render_markdown(&brief);
+        assert!(md.contains("### Assigned Parent"));
+        assert!(md.contains("parent-route"));
+        assert!(md.contains("### Direct Failed Siblings"));
+        assert!(!md.contains("Retired / Saturated Mechanism Index"));
     }
 }

@@ -268,12 +268,20 @@ struct ActionContext<'a> {
 }
 
 #[derive(Clone, Debug)]
+struct WaveEvent {
+    round: u32,
+    cost_units: f64,
+    updates: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
 struct WorldRun {
     probes: usize,
     cost_units: f64,
     waves: usize,
     best_delta: Option<f64>,
     runtime: Vec<NodeRuntime>,
+    wave_events: Vec<WaveEvent>,
 }
 
 #[derive(Clone, Debug)]
@@ -550,6 +558,7 @@ fn run_world(
     let mut probes = 0;
     let mut cost_units = 0.0;
     let mut waves = 0;
+    let mut wave_events = Vec::new();
     let max_confirmations = controller.max_confirmations(config);
 
     let rounds: BTreeSet<u32> = world
@@ -647,6 +656,15 @@ fn run_world(
             remaining -= batch.len();
 
             let touched: BTreeSet<usize> = batch.iter().map(|action| action.node_index).collect();
+            let updates: Vec<(usize, usize)> = touched
+                .iter()
+                .map(|&node_index| (node_index, runtime[node_index].revealed_evals))
+                .collect();
+            wave_events.push(WaveEvent {
+                round,
+                cost_units,
+                updates,
+            });
             for node_index in touched {
                 let record = world[node_index];
                 let samples = revealed_samples(record, &runtime[node_index]);
@@ -697,6 +715,7 @@ fn run_world(
         waves,
         best_delta,
         runtime,
+        wave_events,
     }
 }
 
@@ -1119,44 +1138,167 @@ fn summarize_misses(world: &[&LedgerRecord], run: &WorldRun, min_gain: f64) -> M
     }
 }
 
-/// Score one frozen world from its cross-beta quality-cost frontier.
-fn score_world(
-    world: &[&LedgerRecord],
-    runs: &[(f64, WorldRun)],
-    config: &ReplayConfig,
-) -> Option<f64> {
-    let run_best = world
-        .iter()
-        .flat_map(|record| record.deltas())
-        .reduce(f64::max)?;
-    if run_best <= 0.0 {
-        return None;
-    }
+struct WorldEbScale {
+    ref_budget: f64,
+    prior_mean: f64,
+    prior_strength: f64,
+    run_best_eb: f64,
+    total_rounds: usize,
+}
+
+/// Compute Empirical-Bayes shrinkage scale, confirmation-aware reference budget,
+/// and fixed round horizon for one frozen world.
+fn compute_world_eb_scale(world: &[&LedgerRecord], config: &ReplayConfig) -> Option<WorldEbScale> {
+    let max_evals = config.max_confirmations_per_candidate.saturating_add(1);
     let ref_budget: f64 = world
         .iter()
-        .filter_map(|record| record.evaluations.first())
+        .flat_map(|record| record.evaluations.iter().take(max_evals))
         .map(|evaluation| {
             evaluation
                 .effective_cost(config.cost_config.as_ref())
                 .max(0.0)
         })
         .sum();
-    if ref_budget <= 0.0 {
+    if ref_budget <= 0.0 || !ref_budget.is_finite() {
         return None;
     }
 
-    let points: Vec<(f64, f64)> = runs
+    let mut candidate_means = Vec::new();
+    let mut candidate_counts = Vec::new();
+    let mut raw_best = f64::NEG_INFINITY;
+    for record in world {
+        let deltas: Vec<f64> = record
+            .evaluations
+            .iter()
+            .take(max_evals)
+            .filter_map(|evaluation| evaluation.resolved_delta())
+            .filter(|value| value.is_finite())
+            .collect();
+        if deltas.is_empty() {
+            continue;
+        }
+        for &d in &deltas {
+            raw_best = raw_best.max(d);
+        }
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        candidate_means.push(mean);
+        candidate_counts.push(deltas.len());
+    }
+    if candidate_means.is_empty() || raw_best <= 0.0 {
+        return None;
+    }
+
+    let prior_strength = crate::archive::eb_prior_strength(
+        &candidate_means,
+        &candidate_counts,
+        config.noise.as_ref(),
+    );
+    let mut prior_mean = crate::archive::median(&candidate_means);
+    let best_eb_for = |prior: f64| -> f64 {
+        candidate_means
+            .iter()
+            .zip(candidate_counts.iter())
+            .map(|(&mean, &count)| {
+                let m = count as f64;
+                (m * mean + prior_strength * prior) / (m + prior_strength)
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let mut run_best_eb = best_eb_for(prior_mean);
+    if run_best_eb <= 0.0 {
+        // World has positive raw gain despite strongly negative median; shrink toward 0.0 baseline.
+        prior_mean = 0.0;
+        run_best_eb = best_eb_for(prior_mean);
+    }
+    if run_best_eb <= 0.0 || !run_best_eb.is_finite() {
+        return None;
+    }
+
+    let rounds: BTreeSet<u32> = world
         .iter()
-        .map(|(_, run)| {
-            let attainment = run.best_delta.unwrap_or(0.0).max(0.0).min(run_best) / run_best;
-            (run.cost_units, attainment)
+        .flat_map(|record| {
+            std::iter::once(record.round).chain(
+                record
+                    .evaluations
+                    .iter()
+                    .take(max_evals)
+                    .filter_map(|evaluation| evaluation.round),
+            )
         })
         .collect();
-    let auc = normalized_hypervolume(&points, ref_budget);
+    let total_rounds = rounds.len().max(1);
+
+    Some(WorldEbScale {
+        ref_budget,
+        prior_mean,
+        prior_strength,
+        run_best_eb,
+        total_rounds,
+    })
+}
+
+/// Compute Empirical-Bayes shrunk mean for a candidate's revealed prefix.
+fn candidate_eb_mean(
+    record: &LedgerRecord,
+    revealed_evals: usize,
+    prior_mean: f64,
+    prior_strength: f64,
+) -> Option<f64> {
+    let deltas: Vec<f64> = record.evaluations[..revealed_evals]
+        .iter()
+        .filter_map(|evaluation| evaluation.resolved_delta())
+        .filter(|value| value.is_finite())
+        .collect();
+    if deltas.is_empty() {
+        return None;
+    }
+    let m = deltas.len() as f64;
+    let mean = deltas.iter().sum::<f64>() / m;
+    Some((m * mean + prior_strength * prior_mean) / (m + prior_strength))
+}
+
+/// Score one frozen world from its anytime EB-shrunk quality-cost trajectory
+/// normalized against the confirmation-aware reference budget and fixed round horizon.
+fn score_world(
+    world: &[&LedgerRecord],
+    runs: &[(f64, WorldRun)],
+    config: &ReplayConfig,
+) -> Option<f64> {
+    if runs.is_empty() {
+        return None;
+    }
+    let scale = compute_world_eb_scale(world, config)?;
+
+    let mut run_aucs = Vec::with_capacity(runs.len());
+    for (_, run) in runs {
+        let mut current_eb: Vec<Option<f64>> = vec![None; world.len()];
+        let mut points: Vec<(f64, f64)> = Vec::with_capacity(run.wave_events.len());
+        for event in &run.wave_events {
+            for &(node_index, new_count) in &event.updates {
+                current_eb[node_index] = candidate_eb_mean(
+                    world[node_index],
+                    new_count,
+                    scale.prior_mean,
+                    scale.prior_strength,
+                );
+            }
+            let best_eb = current_eb.iter().flatten().copied().reduce(f64::max);
+            let attainment = match best_eb {
+                Some(eb) if eb.is_finite() => {
+                    eb.max(0.0).min(scale.run_best_eb) / scale.run_best_eb
+                }
+                _ => 0.0,
+            };
+            points.push((event.cost_units, attainment));
+        }
+        run_aucs.push(normalized_hypervolume(&points, scale.ref_budget));
+    }
+    let auc = run_aucs.iter().sum::<f64>() / run_aucs.len() as f64;
+
     let penalties: Vec<f64> = runs
         .iter()
         .filter(|(_, run)| run.probes > 0)
-        .map(|(_, run)| run.waves as f64 / run.probes as f64)
+        .map(|(_, run)| run.waves as f64 / scale.total_rounds.max(1) as f64)
         .collect();
     let penalty = if penalties.is_empty() {
         1.0
@@ -1164,6 +1306,131 @@ fn score_world(
         penalties.iter().sum::<f64>() / penalties.len() as f64
     };
     Some(auc - config.parallelism_penalty.max(0.0) * penalty)
+}
+
+/// Compute Dawid's prequential round-stratified gain-per-cost statistic (`Z_preq`)
+/// comparing a built-in policy against `PolicyKind::Fixed` across ordered worlds.
+pub(crate) fn prequential_gain_per_cost_z_builtin(
+    worlds: &[Vec<&LedgerRecord>],
+    policy: PolicyKind,
+    config: &ReplayConfig,
+) -> Option<f64> {
+    prequential_gain_per_cost_z(worlds, Controller::Builtin(policy), config)
+}
+
+/// Compute Dawid's prequential round-stratified gain-per-cost statistic (`Z_preq`)
+/// comparing a parametric policy against `PolicyKind::Fixed` across ordered worlds.
+pub(crate) fn prequential_gain_per_cost_z_parametric(
+    worlds: &[Vec<&LedgerRecord>],
+    policy: &ParametricPolicy,
+    config: &ReplayConfig,
+) -> Option<f64> {
+    prequential_gain_per_cost_z(worlds, Controller::Parametric(policy), config)
+}
+
+fn prequential_gain_per_cost_z(
+    worlds: &[Vec<&LedgerRecord>],
+    controller: Controller<'_>,
+    config: &ReplayConfig,
+) -> Option<f64> {
+    let max_evals = config.max_confirmations_per_candidate.saturating_add(1);
+    let mut diffs = Vec::new();
+
+    for world in worlds {
+        let Some(scale) = compute_world_eb_scale(world, config) else {
+            continue;
+        };
+        let pol_run = run_world(controller, world, config.default_beta, config);
+        let fix_run = run_world(
+            Controller::Builtin(PolicyKind::Fixed),
+            world,
+            config.default_beta,
+            config,
+        );
+
+        let rounds: BTreeSet<u32> = world
+            .iter()
+            .flat_map(|record| {
+                std::iter::once(record.round).chain(
+                    record
+                        .evaluations
+                        .iter()
+                        .take(max_evals)
+                        .filter_map(|evaluation| evaluation.round),
+                )
+            })
+            .collect();
+
+        let mut pol_idx = 0usize;
+        let mut fix_idx = 0usize;
+        let mut pol_cost = 0.0_f64;
+        let mut fix_cost = 0.0_f64;
+        let mut pol_ebs: Vec<Option<f64>> = vec![None; world.len()];
+        let mut fix_ebs: Vec<Option<f64>> = vec![None; world.len()];
+
+        for round in rounds {
+            while pol_idx < pol_run.wave_events.len() && pol_run.wave_events[pol_idx].round <= round
+            {
+                let event = &pol_run.wave_events[pol_idx];
+                pol_cost = event.cost_units;
+                for &(node_index, count) in &event.updates {
+                    pol_ebs[node_index] = candidate_eb_mean(
+                        world[node_index],
+                        count,
+                        scale.prior_mean,
+                        scale.prior_strength,
+                    );
+                }
+                pol_idx += 1;
+            }
+            while fix_idx < fix_run.wave_events.len() && fix_run.wave_events[fix_idx].round <= round
+            {
+                let event = &fix_run.wave_events[fix_idx];
+                fix_cost = event.cost_units;
+                for &(node_index, count) in &event.updates {
+                    fix_ebs[node_index] = candidate_eb_mean(
+                        world[node_index],
+                        count,
+                        scale.prior_mean,
+                        scale.prior_strength,
+                    );
+                }
+                fix_idx += 1;
+            }
+
+            let c_pol = pol_cost / scale.ref_budget;
+            let c_fix = fix_cost / scale.ref_budget;
+            if c_pol <= 0.0 && c_fix <= 0.0 {
+                continue;
+            }
+            let att_pol = match pol_ebs.iter().flatten().copied().reduce(f64::max) {
+                Some(eb) if eb.is_finite() => {
+                    eb.max(0.0).min(scale.run_best_eb) / scale.run_best_eb
+                }
+                _ => 0.0,
+            };
+            let att_fix = match fix_ebs.iter().flatten().copied().reduce(f64::max) {
+                Some(eb) if eb.is_finite() => {
+                    eb.max(0.0).min(scale.run_best_eb) / scale.run_best_eb
+                }
+                _ => 0.0,
+            };
+            let eff_pol = if c_pol > 0.0 { att_pol / c_pol } else { 0.0 };
+            let eff_fix = if c_fix > 0.0 { att_fix / c_fix } else { 0.0 };
+            diffs.push(eff_pol - eff_fix);
+        }
+    }
+
+    if diffs.is_empty() {
+        return None;
+    }
+    let sum: f64 = diffs.iter().sum();
+    let sum_sq: f64 = diffs.iter().map(|d| d * d).sum();
+    if sum_sq <= 1e-18 {
+        Some(0.0)
+    } else {
+        Some(sum / sum_sq.sqrt())
+    }
 }
 
 /// Compute a normalized quality-cost hypervolume over non-dominated points.
@@ -1427,5 +1694,101 @@ mod tests {
         // or picks other before cooling f-bad. Total noisy reveals <= 2.
         assert!(reports[0].probes <= 5);
         assert_eq!(reports[0].per_world[0].missed_high_gain.len(), 0);
+    }
+
+    #[test]
+    fn fixed_and_adaptive_cautious_do_not_clamp_auc_to_zero() {
+        let mut champ = node("champ", 1, 0, None, true, "f1");
+        champ.evaluations = [5.2, 5.0, 5.1]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, delta)| EvaluationRecord {
+                id: format!("champ:e{idx}"),
+                round: Some(idx as u32 + 1),
+                delta: Some(delta),
+                cost_units: 1.0,
+                ..EvaluationRecord::default()
+            })
+            .collect();
+        let records = vec![
+            champ,
+            node("other-1", 1, 1, Some(0.5), false, "f2"),
+            node("other-2", 2, 0, Some(0.2), false, "f3"),
+            node("other-3", 3, 0, Some(0.1), false, "f4"),
+        ];
+        let config = ReplayConfig {
+            noise: Some(crate::stats::calibrate_noise(&[-1.5, 0.0, 1.5, 0.0]).unwrap()),
+            max_confirmations_per_candidate: 2,
+            parallelism_penalty: 0.0,
+            ..ReplayConfig::default()
+        };
+        let report = replay_all(&records, &config);
+        let fixed = report
+            .policies
+            .iter()
+            .find(|p| p.policy == PolicyKind::Fixed)
+            .unwrap();
+        let cautious = report
+            .policies
+            .iter()
+            .find(|p| p.policy == PolicyKind::AdaptiveCautious)
+            .unwrap();
+        assert!(
+            fixed.score.unwrap() > 0.1,
+            "Fixed AUC must not clamp to 0.0000; got {:?}",
+            fixed.score
+        );
+        assert!(
+            cautious.score.unwrap() > 0.1,
+            "AdaptiveCautious AUC must not clamp to 0.0000; got {:?}",
+            cautious.score
+        );
+        assert!(
+            cautious.probes > fixed.probes,
+            "AdaptiveCautious should confirm the inconclusive leader"
+        );
+    }
+
+    #[test]
+    fn wave_penalty_denominator_cannot_be_gamed_by_extra_probes() {
+        let records = vec![
+            node("r1-best", 1, 0, Some(6.0), true, "f1"),
+            node("r1-pad1", 1, 1, Some(0.0), false, "f2"),
+            node("r1-pad2", 1, 2, Some(0.0), false, "f3"),
+            node("r1-pad3", 1, 3, Some(0.0), false, "f4"),
+            node("r2-a", 2, 0, Some(0.0), false, "f5"),
+            node("r2-b", 2, 1, Some(0.0), false, "f6"),
+            node("r2-c", 2, 2, Some(0.0), false, "f7"),
+            node("r2-d", 2, 3, Some(0.0), false, "f8"),
+        ];
+        let config = ReplayConfig {
+            workers: 8,
+            parallelism_penalty: 0.5,
+            betas: vec![0.5],
+            default_beta: 0.5,
+            ..ReplayConfig::default()
+        };
+        let report = replay_all(&records, &config);
+        let fixed = report
+            .policies
+            .iter()
+            .find(|p| p.policy == PolicyKind::Fixed)
+            .unwrap();
+        let cap_two = report
+            .policies
+            .iter()
+            .find(|p| p.policy == PolicyKind::CapTwo)
+            .unwrap();
+        // Both take 2 waves over 2 total rounds -> identical wave penalty (2/2 = 1.0),
+        // while CapTwo finds the same optimum at half the cost, so Fixed cannot game
+        // the wave penalty by running 4 extra zero-gain probes.
+        assert_eq!(fixed.per_world[0].waves, cap_two.per_world[0].waves);
+        assert!(fixed.probes > cap_two.probes);
+        assert!(
+            cap_two.score.unwrap() > fixed.score.unwrap(),
+            "extra probes must not beat cheaper policy via wave/probe inflation: cap_two={:?} fixed={:?}",
+            cap_two.score,
+            fixed.score
+        );
     }
 }

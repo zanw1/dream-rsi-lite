@@ -2,9 +2,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::archive::{
+    allocate_parents, evaluate_one_step_sndr, NicheArchive, SndrDiagnostic, GEN_ARM_KEY,
+};
 use crate::chain::ledger_digest;
 use crate::model::{EvaluationRecord, LedgerRecord};
-use crate::replay::{replay_all, PolicyKind, PolicyReport, ReplayConfig};
+use crate::replay::{
+    group_worlds, prequential_gain_per_cost_z_builtin, replay_all, PolicyKind, PolicyReport,
+    ReplayConfig,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BacktestConfig {
@@ -32,6 +38,12 @@ pub struct BacktestReport {
     pub test_worlds: usize,
     pub permutations: Vec<PermutationResult>,
     pub time_split: Option<TimeSplitResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prequential_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permutation_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sndr_diagnostic: Option<SndrDiagnostic>,
     pub warnings: Vec<String>,
 }
 
@@ -91,6 +103,30 @@ pub fn run_backtest(
 
     let permutations =
         permutation_control(records, replay, config.permutations.max(1), config.seed);
+    let permutation_mode = permutation_mode_for_records(records);
+    let prequential_z = if let Some(split) = &time_split {
+        let test_grouped = group_worlds(&test);
+        prequential_gain_per_cost_z_builtin(&test_grouped, split.policy_selected_on_train, replay)
+    } else {
+        let full_report = replay_all(records, replay);
+        let best_non_fixed = full_report
+            .policies
+            .iter()
+            .filter(|entry| entry.policy != PolicyKind::Fixed && entry.score.is_some())
+            .max_by(|left, right| {
+                left.score
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&right.score.unwrap_or(f64::NEG_INFINITY))
+                    .then_with(|| right.policy.name().cmp(left.policy.name()))
+            })
+            .map(|entry| entry.policy);
+        best_non_fixed.and_then(|policy| {
+            let full_grouped = group_worlds(records);
+            prequential_gain_per_cost_z_builtin(&full_grouped, policy, replay)
+        })
+    };
+    let sndr_diagnostic = compute_sndr_diagnostic(records, replay, config.seed);
+
     let analysis_id = crate::model::stable_id(
         "analysis",
         &[
@@ -104,11 +140,14 @@ pub fn run_backtest(
     BacktestReport {
         analysis_id,
         ledger_digest: ledger_digest(records).unwrap_or_default(),
-        design: "chronological_holdout_plus_within_world_label_permutation".to_string(),
+        design: "chronological_holdout_plus_within_round_label_permutation".to_string(),
         train_worlds,
         test_worlds,
         permutations,
         time_split,
+        prequential_z,
+        permutation_mode,
+        sndr_diagnostic,
         warnings,
     }
 }
@@ -382,7 +421,45 @@ fn world_order(records: &[LedgerRecord]) -> WorldOrder {
     }
 }
 
-pub(crate) fn permute_outcomes(records: &[LedgerRecord], seed: u64) -> Vec<LedgerRecord> {
+/// Determine whether within-round permutation is supported or rolling 4-attempt
+/// block fallback is required across `(task_id, world_id)` partitions.
+pub(crate) fn permutation_mode_for_records(records: &[LedgerRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut groups: BTreeMap<(&str, &str), BTreeMap<u32, usize>> = BTreeMap::new();
+    for record in records {
+        *groups
+            .entry((record.task_id.as_str(), record.world_id.as_str()))
+            .or_default()
+            .entry(record.round)
+            .or_default() += 1;
+    }
+    let mut any_within_round = false;
+    let mut any_rolling_block = false;
+    for by_round in groups.values() {
+        let multi_cand_rounds = by_round.values().filter(|&&count| count >= 2).count();
+        if multi_cand_rounds >= 5 {
+            any_within_round = true;
+        } else {
+            any_rolling_block = true;
+        }
+    }
+    match (any_within_round, any_rolling_block) {
+        (true, false) => Some("within_round".to_string()),
+        (false, true) => Some("rolling_block_4".to_string()),
+        (true, true) => Some("mixed_within_round_rolling_block_4".to_string()),
+        (false, false) => None,
+    }
+}
+
+/// Permute whole atomic candidate outcome bundles `(evaluations, submitted, rejected, fail_class)`
+/// within each round when a world has `>= 5` multi-candidate rounds, or fall back to
+/// rolling contiguous 4-attempt block permutation (`B = 4`) for low-width / `W = 1` traces.
+pub(crate) fn permute_outcomes_within_round(
+    records: &[LedgerRecord],
+    seed: u64,
+) -> Vec<LedgerRecord> {
     let mut output = records.to_vec();
     let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (index, record) in output.iter().enumerate() {
@@ -393,36 +470,147 @@ pub(crate) fn permute_outcomes(records: &[LedgerRecord], seed: u64) -> Vec<Ledge
     }
     let mut rng = XorShift64::new(seed);
     for indices in groups.values() {
-        let mut deltas = Vec::new();
-        for index in indices {
-            for evaluation in &output[*index].evaluations {
-                deltas.push(evaluation.resolved_delta());
-            }
+        let mut by_round: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for &idx in indices {
+            by_round.entry(output[idx].round).or_default().push(idx);
         }
-        rng.shuffle(&mut deltas);
-        let mut cursor = 0;
-        for index in indices {
-            for evaluation in &mut output[*index].evaluations {
-                let delta = deltas[cursor];
-                cursor += 1;
-                *evaluation = EvaluationRecord {
-                    delta,
-                    value: None,
-                    baseline_value: None,
-                    ..evaluation.clone()
-                };
+        let multi_cand_rounds = by_round.values().filter(|idxs| idxs.len() >= 2).count();
+        if multi_cand_rounds >= 5 {
+            for round_indices in by_round.values() {
+                if round_indices.len() >= 2 {
+                    shuffle_outcome_bundles(&mut output, round_indices, &mut rng);
+                }
             }
-        }
-        let mut submitted: Vec<bool> = indices
-            .iter()
-            .map(|index| output[*index].submitted)
-            .collect();
-        rng.shuffle(&mut submitted);
-        for (position, index) in indices.iter().enumerate() {
-            output[*index].submitted = submitted[position];
+        } else {
+            let mut ordered = indices.clone();
+            ordered.sort_by(|&left, &right| {
+                (
+                    output[left].round,
+                    output[left].ordinal,
+                    &output[left].candidate_id,
+                )
+                    .cmp(&(
+                        output[right].round,
+                        output[right].ordinal,
+                        &output[right].candidate_id,
+                    ))
+            });
+            let blocks = rolling_blocks(&ordered, 4);
+            for block in blocks {
+                if block.len() >= 2 {
+                    shuffle_outcome_bundles(&mut output, &block, &mut rng);
+                }
+            }
         }
     }
     output
+}
+
+/// Backwards-compatible entry point delegating to `permute_outcomes_within_round`.
+pub(crate) fn permute_outcomes(records: &[LedgerRecord], seed: u64) -> Vec<LedgerRecord> {
+    permute_outcomes_within_round(records, seed)
+}
+
+#[derive(Clone)]
+struct OutcomeBundle {
+    src_round: u32,
+    evaluations: Vec<EvaluationRecord>,
+    submitted: bool,
+    rejected: bool,
+    fail_class: String,
+}
+
+fn shuffle_outcome_bundles(
+    output: &mut [LedgerRecord],
+    slot_indices: &[usize],
+    rng: &mut XorShift64,
+) {
+    let mut bundles: Vec<OutcomeBundle> = slot_indices
+        .iter()
+        .map(|&idx| OutcomeBundle {
+            src_round: output[idx].round,
+            evaluations: output[idx].evaluations.clone(),
+            submitted: output[idx].submitted,
+            rejected: output[idx].rejected,
+            fail_class: output[idx].fail_class.clone(),
+        })
+        .collect();
+    rng.shuffle(&mut bundles);
+    for (&dst_idx, mut bundle) in slot_indices.iter().zip(bundles) {
+        let dst_round = output[dst_idx].round;
+        for eval in &mut bundle.evaluations {
+            if let Some(ev_round) = eval.round {
+                let lag = ev_round.saturating_sub(bundle.src_round);
+                eval.round = Some(dst_round.saturating_add(lag));
+            }
+        }
+        output[dst_idx].evaluations = bundle.evaluations;
+        output[dst_idx].submitted = bundle.submitted;
+        output[dst_idx].rejected = bundle.rejected;
+        output[dst_idx].fail_class = bundle.fail_class;
+    }
+}
+
+fn rolling_blocks(indices: &[usize], block_size: usize) -> Vec<Vec<usize>> {
+    let b = block_size.max(2);
+    let mut blocks: Vec<Vec<usize>> = indices.chunks(b).map(|chunk| chunk.to_vec()).collect();
+    if blocks.len() >= 2 && blocks.last().is_some_and(|tail| tail.len() == 1) {
+        let tail = blocks.pop().expect("non-empty blocks");
+        blocks
+            .last_mut()
+            .expect("preceding block exists")
+            .extend(tail);
+    }
+    blocks
+}
+
+/// Compute optional 1-step myopic SNDR diagnostic when any record carries a
+/// logged `selection_propensity`.
+pub(crate) fn compute_sndr_diagnostic(
+    records: &[LedgerRecord],
+    replay: &ReplayConfig,
+    seed: u64,
+) -> Option<SndrDiagnostic> {
+    let mut logged_by_task: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut total_logged = 0usize;
+    for record in records {
+        if record.selection_propensity.is_some() && !record.deltas().is_empty() {
+            *logged_by_task.entry(record.task_id.as_str()).or_default() += 1;
+            total_logged += 1;
+        }
+    }
+    if total_logged == 0 {
+        return None;
+    }
+
+    let mut target_probs: BTreeMap<String, f64> = BTreeMap::new();
+    for (task_id, task_count) in logged_by_task {
+        let weight = task_count as f64 / total_logged as f64;
+        let latest_round = records
+            .iter()
+            .filter(|r| r.task_id == task_id)
+            .map(|r| r.round)
+            .max()
+            .unwrap_or(1);
+        let archive = NicheArchive::build(records, task_id, None, None, replay.noise.as_ref());
+        let allocation = allocate_parents(
+            &archive,
+            records,
+            replay.workers.max(1),
+            latest_round.saturating_add(1),
+            seed,
+            replay.noise.as_ref(),
+        );
+        for (arm, prob) in allocation.arm_probabilities {
+            let key = if arm == GEN_ARM_KEY {
+                GEN_ARM_KEY.to_string()
+            } else {
+                arm
+            };
+            *target_probs.entry(key).or_default() += weight * prob;
+        }
+    }
+    evaluate_one_step_sndr(records, &target_probs)
 }
 
 struct XorShift64(u64);
@@ -513,5 +701,110 @@ mod tests {
             left.iter().filter(|record| record.submitted).count(),
             records.iter().filter(|record| record.submitted).count()
         );
+    }
+
+    #[test]
+    fn single_worker_world_triggers_rolling_block_4_fallback_instead_of_identity() {
+        let mut records = Vec::new();
+        for round in 1..=8u32 {
+            let mut rec = current_test_record(&format!("w1-r{round}"), &format!("w1-r{round}"));
+            rec.task_id = "task".to_string();
+            rec.world_id = "single-worker-world".to_string();
+            rec.round = round;
+            rec.ordinal = 0;
+            rec.submitted = round == 1;
+            rec.evaluations[0].round = Some(round);
+            rec.evaluations[0].delta = Some(if round == 1 { 8.0 } else { 0.1 * round as f64 });
+            records.push(rec);
+        }
+
+        assert_eq!(
+            permutation_mode_for_records(&records).as_deref(),
+            Some("rolling_block_4")
+        );
+
+        let mut distinct_orders = std::collections::BTreeSet::new();
+        for seed in 1..=20u64 {
+            let permuted = permute_outcomes_within_round(&records, seed);
+            for rec in &permuted {
+                assert!(rec.validate().is_ok(), "permuted record must stay valid");
+            }
+            let order: Vec<i64> = permuted
+                .iter()
+                .map(|r| (r.evaluations[0].delta.unwrap() * 100.0).round() as i64)
+                .collect();
+            distinct_orders.insert(order);
+        }
+        assert!(
+            distinct_orders.len() > 1,
+            "rolling_block_4 fallback must produce non-identity permutations on W=1 traces"
+        );
+
+        let report = run_backtest(
+            &records,
+            &ReplayConfig::default(),
+            &BacktestConfig {
+                permutations: 20,
+                seed: 42,
+                ..BacktestConfig::default()
+            },
+        );
+        assert_eq!(report.permutation_mode.as_deref(), Some("rolling_block_4"));
+        assert!(report.prequential_z.is_some());
+        let early_stop_perm = report
+            .permutations
+            .iter()
+            .find(|p| p.policy == PolicyKind::EarlyStop)
+            .expect("early-stop permutation result");
+        assert!(
+            early_stop_perm.p_value.unwrap() < 1.0,
+            "rolling_block_4 fallback must avoid degenerate p=1.0 on W=1 traces: {early_stop_perm:?}"
+        );
+    }
+
+    #[test]
+    fn multi_worker_world_uses_within_round_atomic_bundle_permutation() {
+        let mut records = Vec::new();
+        for round in 1..=6u32 {
+            for ord in 0..3u32 {
+                let id = format!("r{round}-c{ord}");
+                let mut rec = current_test_record(&id, &id);
+                rec.task_id = "task".to_string();
+                rec.world_id = "multi-worker-world".to_string();
+                rec.round = round;
+                rec.ordinal = ord;
+                rec.submitted = round == 1 && ord == 0;
+                rec.rejected = ord == 2;
+                rec.fail_class = if ord == 2 {
+                    "weak_underexplored".to_string()
+                } else {
+                    "adopted_candidate".to_string()
+                };
+                rec.evaluations[0].round = Some(round);
+                rec.evaluations[0].delta = Some(round as f64 * 10.0 + ord as f64);
+                records.push(rec);
+            }
+        }
+        assert_eq!(
+            permutation_mode_for_records(&records).as_deref(),
+            Some("within_round")
+        );
+        let permuted = permute_outcomes_within_round(&records, 99);
+        // Outcomes must remain within their original round (never cross round boundaries).
+        for round in 1..=6u32 {
+            let mut orig_round_deltas: Vec<i64> = records
+                .iter()
+                .filter(|r| r.round == round)
+                .map(|r| r.evaluations[0].delta.unwrap().round() as i64)
+                .collect();
+            let mut perm_round_deltas: Vec<i64> = permuted
+                .iter()
+                .filter(|r| r.round == round)
+                .map(|r| r.evaluations[0].delta.unwrap().round() as i64)
+                .collect();
+            orig_round_deltas.sort();
+            perm_round_deltas.sort();
+            assert_eq!(orig_round_deltas, perm_round_deltas);
+        }
     }
 }
