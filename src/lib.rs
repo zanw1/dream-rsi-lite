@@ -39,7 +39,20 @@ use crate::model::LedgerRecord;
 /// The detector is intentionally line-based so mixed migration files remain
 /// inspectable instead of being silently reinterpreted.
 pub fn load_ledger(path: &Path) -> Result<Vec<LedgerRecord>> {
-    let file = File::open(path).with_context(|| format!("open ledger {}", path.display()))?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "ledger file `{}` does not exist yet.\n  - standalone empty ledger: `dream-rsi init --ledger {} --task <task_id>` (or append directly: `dream-rsi append {} <record.json>`)\n  - active workspace with evaluator: `dream-rsi init --task <task_id> --evaluator-cmd \"<cmd>\"`",
+                path.display(),
+                path.display(),
+                path.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("open ledger {}", path.display()));
+        }
+    };
     let reader = BufReader::new(file);
     let mut records = Vec::new();
 

@@ -28,9 +28,9 @@ use dream_rsi_lite::diff_sketch::extract_diff_sketch;
 use dream_rsi_lite::dream::{run_dream, DreamConfig, DreamReport};
 use dream_rsi_lite::drift::{analyze_drift, DriftReport, DriftStatus};
 use dream_rsi_lite::harness::{
-    checkout_candidate, eval_workspace, init_workspace, next_assignment, run_round, CheckoutReport,
-    DriverKind, EvalReceipt, EvalRequest, HarnessConfig, InitReport, InitTarget, RunRoundOptions,
-    RunRoundReport, TokenUsage,
+    calibrate_baseline_noise, checkout_candidate, eval_workspace, init_workspace, next_assignment,
+    run_round, BaselineCalibrationReport, CheckoutReport, DriverKind, EvalReceipt, EvalRequest,
+    HarnessConfig, InitReport, InitTarget, RunRoundOptions, RunRoundReport, TokenUsage,
 };
 use dream_rsi_lite::hook::{evaluate_hook_payload, HookDialect};
 use dream_rsi_lite::intake::{
@@ -131,6 +131,10 @@ enum Command {
         world_id: String,
         #[arg(long, default_value_t = 1)]
         round: u32,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        sig: Option<String>,
     },
     /// Extract unrecorded REPORT.md rounds into draft canonical v2 JSONL.
     Backfill {
@@ -367,14 +371,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Initialize a standalone or multi-agent Dream-RSI workspace with sealed protected paths.
+    /// Initialize a standalone or multi-agent Dream-RSI workspace (or a standalone empty ledger via `--ledger`).
     Init {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
         #[arg(long)]
-        task: String,
+        task: Option<String>,
         #[arg(long, default_value = "world-day-1")]
         world_id: String,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
         #[arg(long)]
         evaluator_cmd: Option<String>,
         #[arg(long)]
@@ -391,6 +397,8 @@ enum Command {
         max_confirmations: usize,
         #[arg(long, default_value = "maximize")]
         direction: String,
+        #[arg(long, default_value_t = 0)]
+        calibrate_baseline: usize,
         #[arg(long)]
         no_git: bool,
         #[arg(long, default_value = "standalone")]
@@ -524,8 +532,17 @@ fn run(cli: Cli) -> Result<()> {
             task,
             world_id,
             round,
+            name,
+            sig,
         } => {
-            print_template(profile, &task, &world_id, round)?;
+            print_template(
+                profile,
+                &task,
+                &world_id,
+                round,
+                name.as_deref(),
+                sig.as_deref(),
+            )?;
             Ok(())
         }
         Command::Backfill {
@@ -1013,6 +1030,7 @@ fn run(cli: Cli) -> Result<()> {
             dir,
             task,
             world_id,
+            ledger,
             evaluator_cmd,
             evaluator_entrypoint,
             build_cmd,
@@ -1021,10 +1039,89 @@ fn run(cli: Cli) -> Result<()> {
             min_gain,
             max_confirmations,
             direction,
+            calibrate_baseline,
             no_git,
             targets,
             json,
         } => {
+            let has_eval = evaluator_cmd
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || evaluator_entrypoint
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+
+            if let Some(ledger_path) = ledger.as_deref().filter(|_| !has_eval) {
+                let resolved_task = task
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        ledger_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("my-task")
+                            .to_string()
+                    });
+                if let Some(parent) = ledger_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).with_context(|| {
+                            format!("create ledger parent dir {}", parent.display())
+                        })?;
+                    }
+                }
+                let created = if !ledger_path.exists() {
+                    File::create(ledger_path)
+                        .with_context(|| format!("create ledger {}", ledger_path.display()))?;
+                    true
+                } else {
+                    false
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "mode": "ledger_only",
+                            "task_id": resolved_task,
+                            "world_id": world_id,
+                            "ledger_path": ledger_path,
+                            "created": created,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "initialized standalone ledger: {} (created={created})",
+                        ledger_path.display()
+                    );
+                    println!("cold-start next steps:");
+                    println!(
+                        "  1. dream-rsi template --profile minimal --task {resolved_task} --world-id {world_id} --round 1 --name <mech> > cand.json"
+                    );
+                    println!("  2. dream-rsi admit {} cand.json", ledger_path.display());
+                    println!("  3. dream-rsi append {} cand.json", ledger_path.display());
+                    println!(
+                        "  4. repeat baseline >=3x and run: dream-rsi calibrate {} --output noise.json",
+                        ledger_path.display()
+                    );
+                }
+                return Ok(());
+            }
+
+            let task = task
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--task <task_id> is required for workspace init (or pass --ledger <path> for standalone ledger-only cold start)"
+                    )
+                })?;
+
             let resolved_eval_cmd = match evaluator_cmd
                 .as_deref()
                 .map(str::trim)
@@ -1040,7 +1137,7 @@ fn run(cli: Cli) -> Result<()> {
                         "{sealed_evaluator}".to_string()
                     } else {
                         bail!(
-                            "--evaluator-cmd is required (or specify --evaluator-entrypoint <relpath>)"
+                            "--evaluator-cmd is required for workspace init (or pass --evaluator-entrypoint <relpath>, or --ledger <path> for standalone ledger-only cold start)"
                         );
                     }
                 }
@@ -1083,10 +1180,43 @@ fn run(cli: Cli) -> Result<()> {
                 ..HarnessConfig::default()
             };
             let report = init_workspace(&dir, cfg, &parsed_targets)?;
+            let calibration: Option<BaselineCalibrationReport> = if calibrate_baseline > 0 {
+                Some(calibrate_baseline_noise(&dir, calibrate_baseline)?)
+            } else {
+                None
+            };
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                if let Some(cal) = calibration {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "workspace_root": report.workspace_root,
+                            "state_dir": report.state_dir,
+                            "config_path": report.config_path,
+                            "ledger_path": report.ledger_path,
+                            "no_git": report.no_git,
+                            "sealed_files": report.sealed_files,
+                            "baseline_snapshot_files": report.baseline_snapshot_files,
+                            "targets_applied": report.targets_applied,
+                            "files_written": report.files_written,
+                            "notes": report.notes,
+                            "baseline_calibration": cal,
+                        }))?
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
             } else {
                 print_init_report(&report);
+                if let Some(cal) = calibration {
+                    println!(
+                        "baseline_calibration: {} samples, stdev={:.4}, noise_band={:.4} -> {}",
+                        cal.samples,
+                        cal.noise_model.stdev,
+                        cal.noise_model.noise_band,
+                        cal.noise_model_path.display()
+                    );
+                }
             }
             Ok(())
         }
@@ -1460,18 +1590,42 @@ fn calibrate_command(
 }
 
 /// Emit a copy-pasteable JSON template for append or admit.
-fn print_template(profile: TemplateProfile, task: &str, world_id: &str, round: u32) -> Result<()> {
+fn print_template(
+    profile: TemplateProfile,
+    task: &str,
+    world_id: &str,
+    round: u32,
+    name: Option<&str>,
+    sig: Option<&str>,
+) -> Result<()> {
+    let resolved_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{task}-r{round}-probe"));
+    let resolved_sig = sig
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resolved_name.clone());
+    let cand_id = format!("{task}-r{round}-{resolved_name}");
+
     let payload = match profile {
         TemplateProfile::Minimal => json!({
             "schema_version": 2,
-            "candidate_id": format!("{task}-r{round}-cand1"),
+            "candidate_id": cand_id,
             "task_id": task,
             "world_id": world_id,
             "round": round,
-            "name": "replace-with-mechanism-name",
+            "name": resolved_name,
+            "origin": "new",
+            "mechanism": {
+                "signature": resolved_sig,
+                "provenance": "explicit"
+            },
             "evaluations": [
                 {
-                    "id": format!("{task}-r{round}-cand1:e0"),
+                    "id": format!("{cand_id}:e0"),
                     "delta": null
                 }
             ],
@@ -1479,31 +1633,31 @@ fn print_template(profile: TemplateProfile, task: &str, world_id: &str, round: u
         }),
         TemplateProfile::Recommended => json!({
             "schema_version": 2,
-            "candidate_id": format!("{task}-r{round}-cand1"),
+            "candidate_id": cand_id,
             "task_id": task,
             "world_id": world_id,
             "round": round,
             "day_index": 1,
             "ordinal": 0,
-            "name": "replace-with-mechanism-name",
+            "name": resolved_name,
             "parent_id": null,
-            "route_family_id": "fam-mechanism",
+            "route_family_id": format!("fam-{resolved_sig}"),
             "origin": "new",
-            "artifact_hash": "sha256:replace-with-code-digest",
+            "artifact_hash": null,
             "mechanism": {
-                "signature": "normalized-mechanism-signature",
-                "description": "concrete algorithmic change",
-                "intervention_point": "where it intervenes",
-                "causal_chain": "why it should improve the target metric",
-                "core_operator": "short operator label",
-                "assumptions": ["same evaluator"],
-                "target_bottleneck": "primary bottleneck",
-                "tags": ["tag1"],
+                "signature": resolved_sig,
+                "description": null,
+                "intervention_point": null,
+                "causal_chain": null,
+                "core_operator": null,
+                "assumptions": [],
+                "target_bottleneck": null,
+                "tags": [],
                 "provenance": "explicit"
             },
             "evaluations": [
                 {
-                    "id": format!("{task}-r{round}-cand1:e0"),
+                    "id": format!("{cand_id}:e0"),
                     "metric_name": "gain_pct",
                     "seed": "s0",
                     "round": round,
@@ -1511,33 +1665,33 @@ fn print_template(profile: TemplateProfile, task: &str, world_id: &str, round: u
                     "baseline_value": null,
                     "delta": 0.0,
                     "cost_units": 1.0,
-                    "input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                    "output_tokens": 0,
+                    "input_tokens": null,
+                    "cache_read_input_tokens": null,
+                    "output_tokens": null,
                     "eval_calls_billed": 1,
-                    "wall_seconds": 0.0,
-                    "gpu_seconds": 0.0
+                    "wall_seconds": null,
+                    "gpu_seconds": null
                 }
             ],
             "submitted": false,
             "rejected": false,
             "fail_class": "weak_underexplored",
-            "source": "path/to/report.md"
+            "source": null
         }),
         TemplateProfile::Intake => json!({
             "task_id": task,
             "world_id": world_id,
             "round": round,
             "ordinal": 0,
-            "name": "replace-with-mechanism-name",
+            "name": resolved_name,
             "parent_id": null,
-            "route_family_id": "fam-mechanism",
+            "route_family_id": format!("fam-{resolved_sig}"),
             "origin": "new",
             "artifact_hash": null,
             "mechanism": {
-                "signature": "normalized-mechanism-signature",
-                "description": "concrete algorithmic change",
-                "core_operator": "short operator label",
+                "signature": resolved_sig,
+                "description": null,
+                "core_operator": null,
                 "provenance": "explicit"
             }
         }),
@@ -2463,28 +2617,39 @@ fn print_eval_receipt(receipt: &EvalReceipt) {
 /// Print parallel round execution summary across all worker slots.
 fn print_run_round(report: &RunRoundReport) {
     println!(
-        "run-round: task={} world={} round={} workers={}",
-        report.task_id, report.world_id, report.round, report.workers
+        "run-round: task={} world={} round={} workers={} committed={} deduplicated={} failed={}",
+        report.task_id,
+        report.world_id,
+        report.round,
+        report.workers,
+        report.committed_count,
+        report.deduplicated_count,
+        report.failed_count
     );
     println!(
-        "{:>4} {:<12} {:<18} {:>9} {:<18} {:<18} {:>10} error",
-        "slot", "role", "parent_id", "auto_eval", "candidate_id", "eval_status", "mean_delta"
+        "{:>4} {:<10} {:<16} {:<24} {:<16} {:<18} {:>9} note",
+        "slot", "role", "parent_id", "focus_locus", "candidate_id", "eval_status", "delta"
     );
     for res in &report.results {
         let status_str = res
             .eval_status
             .map(|s| format!("{s:?}"))
             .unwrap_or_else(|| "-".to_string());
+        let note = res
+            .dedup_reason
+            .as_deref()
+            .or(res.error.as_deref())
+            .unwrap_or("-");
         println!(
-            "{:>4} {:<12} {:<18} {:>9} {:<18} {:<18} {:>10} {}",
+            "{:>4} {:<10} {:<16} {:<24} {:<16} {:<18} {:>9} {}",
             res.slot,
             origin_label(res.role),
             res.parent_id.as_deref().unwrap_or("-"),
-            res.auto_evaluated,
+            res.focus_locus.as_deref().unwrap_or("-"),
             res.committed_candidate_id.as_deref().unwrap_or("-"),
             status_str,
             format_optional(res.mean_delta, 4),
-            res.error.as_deref().unwrap_or("-")
+            note
         );
     }
 }

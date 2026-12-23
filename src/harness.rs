@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,9 @@ use crate::model::{
     LedgerRecord, MechanismProvenance, MechanismRecord, Origin, PairingSchedule,
     CURRENT_SCHEMA_VERSION,
 };
-use crate::stats::{classify_evidence_va_sprt, EvidenceState, NoiseModel, SequentialConfig};
+use crate::stats::{
+    calibrate_noise, classify_evidence_va_sprt, EvidenceState, NoiseModel, SequentialConfig,
+};
 use crate::triage::{analyze_triage, CandidateTriage};
 
 /// Process-local monotonic counter for collision-free lease tokens and temp artifacts.
@@ -559,17 +561,32 @@ pub struct WorkerMetaOut {
     pub usage: Option<TokenUsage>,
 }
 
+/// Summary returned by `calibrate_baseline_noise` during cold-start workspace bootstrap.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BaselineCalibrationReport {
+    pub candidate_id: String,
+    pub samples: usize,
+    pub noise_model_path: PathBuf,
+    pub noise_model: NoiseModel,
+}
+
 /// Outcome of one worker slot in `run_round`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerSlotResult {
     pub slot: usize,
     pub role: Origin,
     pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_locus: Option<String>,
     pub lease_token: String,
     pub driver_exit_code: Option<i32>,
     pub auto_evaluated: bool,
     pub committed_candidate_id: Option<String>,
     pub eval_status: Option<EvalStatus>,
+    #[serde(default)]
+    pub deduplicated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_reason: Option<String>,
     pub mean_delta: Option<f64>,
     pub usage: Option<TokenUsage>,
     pub error: Option<String>,
@@ -582,6 +599,9 @@ pub struct RunRoundReport {
     pub world_id: String,
     pub round: u32,
     pub workers: usize,
+    pub committed_count: usize,
+    pub deduplicated_count: usize,
+    pub failed_count: usize,
     pub selection: ParentSelectionReport,
     pub results: Vec<WorkerSlotResult>,
 }
@@ -1623,9 +1643,38 @@ pub fn run_round(workspace: &Path, opts: RunRoundOptions) -> Result<RunRoundRepo
     let common_dir = in_git.then(|| git_common_dir(&workspace_root)).flatten();
     let git_wt_lock = Mutex::new(());
 
+    // Pre-partition structural workspace focus loci so parallel slots (including cold-start
+    // multi-GEN rounds) target distinct code regions instead of colliding on the same edit.
+    let discovered_loci =
+        discover_workspace_focus_loci(&workspace_root, &cfg, &records, selection.slots.len());
+    let slot_assignments: Vec<(Option<String>, Vec<String>)> = selection
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            let own_focus = discovered_loci.get(idx).cloned();
+            let peers: Vec<String> = selection
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(other_idx, _)| *other_idx != idx)
+                .map(|(other_idx, other)| {
+                    let target = other
+                        .parent_id
+                        .as_deref()
+                        .or_else(|| discovered_loci.get(other_idx).map(String::as_str))
+                        .unwrap_or("unassigned");
+                    format!("slot-{}({}:{})", other.slot, origin_str(other.role), target)
+                })
+                .collect();
+            let _ = slot;
+            (own_focus, peers)
+        })
+        .collect();
+
     let mut slot_results: Vec<WorkerSlotResult> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(selection.slots.len());
-        for slot in &selection.slots {
+        for (idx, slot) in selection.slots.iter().enumerate() {
             let ws_root_ref = &workspace_root;
             let state_dir_ref = &state_dir;
             let cfg_ref = &cfg;
@@ -1634,6 +1683,8 @@ pub fn run_round(workspace: &Path, opts: RunRoundOptions) -> Result<RunRoundRepo
             let opts_ref = &opts;
             let common_dir_ref = common_dir.as_deref();
             let git_lock_ref = &git_wt_lock;
+            let focus_ref = slot_assignments[idx].0.as_deref();
+            let peers_ref = slot_assignments[idx].1.as_slice();
 
             handles.push(scope.spawn(move || {
                 execute_worker_slot(
@@ -1643,6 +1694,9 @@ pub fn run_round(workspace: &Path, opts: RunRoundOptions) -> Result<RunRoundRepo
                     records_ref,
                     noise_ref,
                     slot,
+                    workers,
+                    focus_ref,
+                    peers_ref,
                     round,
                     in_git,
                     common_dir_ref,
@@ -1660,11 +1714,14 @@ pub fn run_round(workspace: &Path, opts: RunRoundOptions) -> Result<RunRoundRepo
                     slot: usize::MAX,
                     role: Origin::Unknown,
                     parent_id: None,
+                    focus_locus: None,
                     lease_token: String::new(),
                     driver_exit_code: None,
                     auto_evaluated: false,
                     committed_candidate_id: None,
                     eval_status: None,
+                    deduplicated: false,
+                    dedup_reason: None,
                     mean_delta: None,
                     usage: None,
                     error: Some("worker slot thread panicked".to_string()),
@@ -1676,13 +1733,185 @@ pub fn run_round(workspace: &Path, opts: RunRoundOptions) -> Result<RunRoundRepo
 
     slot_results.sort_by_key(|r| r.slot);
 
+    let committed_count = slot_results
+        .iter()
+        .filter(|r| r.eval_status == Some(EvalStatus::Committed))
+        .count();
+    let deduplicated_count = slot_results.iter().filter(|r| r.deduplicated).count();
+    let failed_count = slot_results
+        .iter()
+        .filter(|r| r.error.is_some() && !r.deduplicated)
+        .count();
+
     Ok(RunRoundReport {
         task_id: cfg.task_id,
         world_id: cfg.world_id,
         round,
         workers,
+        committed_count,
+        deduplicated_count,
+        failed_count,
         selection,
         results: slot_results,
+    })
+}
+
+/// Run `replicates` baseline evaluations against the sealed evaluator during cold-start
+/// initialization, append a genesis `"baseline-calibration"` record to the hash-chained
+/// ledger, and save `<state_dir>/noise.json`.
+pub fn calibrate_baseline_noise(
+    workspace: &Path,
+    replicates: usize,
+) -> Result<BaselineCalibrationReport> {
+    if replicates < 2 {
+        bail!("--calibrate-baseline requires at least 2 replicates (got {replicates})");
+    }
+    let (workspace_root, state_dir, cfg) = load_config(workspace)?;
+    let exec_dir = resolve_exec_dir(workspace, &workspace_root, &state_dir);
+    let tampered = verify_protected_paths(&exec_dir, &state_dir)?;
+    if !tampered.is_empty() {
+        restore_protected_paths(&exec_dir, &state_dir, &tampered)?;
+        bail!(
+            "protected paths were modified before baseline calibration and have been restored: {}",
+            tampered.join(", ")
+        );
+    }
+
+    let seeds = if cfg.seeds.is_empty() {
+        default_seeds()
+    } else {
+        cfg.seeds.clone()
+    };
+
+    let mut raw_readings: Vec<(String, ParsedEvalOutput, f64)> = Vec::with_capacity(replicates);
+    with_bench_lock(&state_dir, || -> Result<()> {
+        for idx in 0..replicates {
+            let seed = &seeds[idx % seeds.len()];
+            let order = if idx % 2 == 0 { "AB" } else { "BA" };
+            let outcome = run_abba_seed(
+                &exec_dir,
+                &state_dir,
+                &cfg,
+                "baseline-calibration",
+                seed,
+                order,
+                None,
+            )?;
+            match outcome {
+                SeedRunOutcome::Measured {
+                    parsed,
+                    elapsed_secs,
+                } => raw_readings.push((seed.clone(), parsed, elapsed_secs)),
+                SeedRunOutcome::Failed { message, .. } => {
+                    bail!("baseline calibration replicate {idx} failed: {message}");
+                }
+                SeedRunOutcome::Cancelled => bail!("baseline calibration cancelled"),
+            }
+        }
+        Ok(())
+    })?;
+
+    // Derive paired zero-centered baseline deltas when only raw values exist, or use explicit deltas.
+    let explicit_deltas: Vec<Option<f64>> = raw_readings.iter().map(|(_, p, _)| p.delta).collect();
+    let sample_deltas: Vec<f64> = if explicit_deltas.iter().all(Option::is_some) {
+        explicit_deltas.into_iter().flatten().collect()
+    } else {
+        let vals: Vec<f64> = raw_readings
+            .iter()
+            .filter_map(|(_, p, _)| p.value.or(p.delta))
+            .collect();
+        if vals.len() < 2 {
+            bail!("baseline calibration evaluator did not emit at least 2 numeric values");
+        }
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        vals.into_iter().map(|v| v - mean).collect()
+    };
+
+    let mut noise = calibrate_noise(&sample_deltas)?;
+    let candidate_id = format!("{}-baseline-cal", cfg.task_id);
+    noise.source_task_id = Some(cfg.task_id.clone());
+    noise.source_world_id = Some(cfg.world_id.clone());
+    noise.source_candidate_id = Some(candidate_id.clone());
+
+    let evaluations: Vec<EvaluationRecord> = raw_readings
+        .iter()
+        .enumerate()
+        .map(|(idx, (seed, parsed, elapsed))| EvaluationRecord {
+            id: format!("{candidate_id}:e{idx}"),
+            metric_name: cfg.metric_name.clone(),
+            seed: Some(seed.clone()),
+            round: Some(1),
+            value: parsed.value,
+            baseline_value: parsed.baseline_value,
+            delta: Some(sample_deltas[idx]),
+            cost_units: 1.0,
+            eval_calls_attempted: Some(1),
+            eval_calls_billed: Some(1),
+            failed_calls: Some(0),
+            wall_seconds: Some(*elapsed),
+            case_deltas: parsed.case_deltas.clone(),
+            regime_deltas: parsed.regime_deltas.clone(),
+            pairing: PairingSchedule::AbbaInterleaved,
+            peak_memory_mb: parsed.peak_memory_mb,
+            ..EvaluationRecord::default()
+        })
+        .collect();
+
+    let mut record = LedgerRecord {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        candidate_id: candidate_id.clone(),
+        task_id: cfg.task_id.clone(),
+        world_id: cfg.world_id.clone(),
+        round: 1,
+        day_index: Some(1),
+        ordinal: 0,
+        name: "baseline-calibration".to_string(),
+        parent_id: None,
+        route_family_id: Some("fam-baseline".to_string()),
+        origin: Origin::New,
+        mechanism: MechanismRecord {
+            signature: Some("baseline-calibration".to_string()),
+            description: Some(
+                "frozen baseline repeat measurements for noise calibration".to_string(),
+            ),
+            core_operator: Some("baseline".to_string()),
+            provenance: MechanismProvenance::Explicit,
+            ..MechanismRecord::default()
+        },
+        evaluations,
+        submitted: false,
+        rejected: false,
+        fail_class: "baseline_calibration".to_string(),
+        source: Some("init_calibrate_baseline".to_string()),
+        artifact_hash: cfg.baseline_rev.clone(),
+        seq: None,
+        prev_hash: None,
+        record_hash: None,
+        actor: Some("dream-rsi-init".to_string()),
+        recorded_at: Some(utc_iso8601_now()),
+        migration_notes: Vec::new(),
+        inspiration_ids: Vec::new(),
+        diff_lines: Some(0),
+        diff_sketch: None,
+        failure_genealogy: None,
+        selection_propensity: None,
+        niche_id: None,
+    };
+
+    let ledger_path = cfg.ledger_path(&state_dir);
+    let existing = load_ledger_if_present(&ledger_path)?;
+    if !existing.iter().any(|r| r.candidate_id == candidate_id) {
+        append_record_locked(&ledger_path, Some(&state_dir), &mut record)?;
+    }
+
+    let noise_path = cfg.noise_model_path(&state_dir);
+    write_file_creating_parents(&noise_path, &serde_json::to_vec_pretty(&noise)?)?;
+
+    Ok(BaselineCalibrationReport {
+        candidate_id,
+        samples: sample_deltas.len(),
+        noise_model_path: noise_path,
+        noise_model: noise,
     })
 }
 
@@ -2049,6 +2278,9 @@ fn execute_worker_slot(
     records: &[LedgerRecord],
     noise: Option<&NoiseModel>,
     slot: &ParentSlot,
+    total_workers: usize,
+    focus_locus: Option<&str>,
+    peer_loci: &[String],
     round: u32,
     in_git: bool,
     common_dir: Option<&Path>,
@@ -2060,6 +2292,7 @@ fn execute_worker_slot(
     let meta_dir = state_dir
         .join("worktrees")
         .join(format!("meta-w{}", slot.slot));
+    let focus_owned = focus_locus.map(ToOwned::to_owned);
 
     let run_res = (|| -> Result<WorkerSlotResult> {
         provision_slot_worktree(
@@ -2078,8 +2311,25 @@ fn execute_worker_slot(
 
         fs::create_dir_all(&meta_dir)
             .with_context(|| format!("create slot meta dir {}", meta_dir.display()))?;
-        let (_brief, brief_md) =
+        let (_brief, mut brief_md) =
             build_bounded_slot_brief(records, cfg, round, slot, noise, MAX_SCOPED_BRIEF_BYTES);
+        if total_workers > 1 {
+            let partition_block = format!(
+                "\n### Parallel Slot Partition (Anti-Collision)\n- Slot: {} of {}\n- Assigned focus locus: `{}`\n- Active sibling targets (avoid duplicating): {}\n",
+                slot.slot,
+                total_workers,
+                focus_locus.unwrap_or("unassigned"),
+                if peer_loci.is_empty() {
+                    "none".to_string()
+                } else {
+                    peer_loci.join(", ")
+                }
+            );
+            brief_md = bound_utf8_markdown(
+                &format!("{brief_md}{partition_block}"),
+                MAX_SCOPED_BRIEF_BYTES,
+            );
+        }
         let brief_file = meta_dir.join("brief.md");
         fs::write(&brief_file, &brief_md)
             .with_context(|| format!("write slot brief {}", brief_file.display()))?;
@@ -2091,10 +2341,13 @@ fn execute_worker_slot(
             "world_id": cfg.world_id,
             "round": round,
             "slot": slot.slot,
+            "workers": total_workers,
             "role": origin_str(slot.role),
             "parent_id": slot.parent_id,
             "parent_name": slot.parent_name,
             "niche_id": slot.niche_id,
+            "focus_locus": focus_locus,
+            "peer_loci": peer_loci,
             "inspiration_id": slot.inspiration_id,
             "repair_target_id": slot.repair_target_id,
             "selection_propensity": slot.selection_propensity,
@@ -2127,6 +2380,13 @@ fn execute_worker_slot(
             &brief_md,
         )?;
         let env_vars = vec![
+            ("DREAM_RSI_SLOT".to_string(), slot.slot.to_string()),
+            ("DREAM_RSI_WORKERS".to_string(), total_workers.to_string()),
+            (
+                "DREAM_RSI_FOCUS_LOCUS".to_string(),
+                focus_locus.unwrap_or_default().to_string(),
+            ),
+            ("DREAM_RSI_PEER_LOCI".to_string(), peer_loci.join(",")),
             (
                 "DREAM_RSI_SLOT_JSON".to_string(),
                 slot_json_file.to_string_lossy().into_owned(),
@@ -2170,11 +2430,14 @@ fn execute_worker_slot(
                 slot: slot.slot,
                 role: slot.role,
                 parent_id: slot.parent_id.clone(),
+                focus_locus: focus_owned.clone(),
                 lease_token: lease_token.clone(),
                 driver_exit_code: driver_out.exit_code,
                 auto_evaluated: false,
                 committed_candidate_id: None,
                 eval_status: None,
+                deduplicated: false,
+                dedup_reason: None,
                 mean_delta: None,
                 usage: parsed_usage,
                 error: Some(if driver_out.timed_out {
@@ -2200,11 +2463,14 @@ fn execute_worker_slot(
                 slot: slot.slot,
                 role: slot.role,
                 parent_id: slot.parent_id.clone(),
+                focus_locus: focus_owned.clone(),
                 lease_token: lease_token.clone(),
                 driver_exit_code: driver_out.exit_code,
                 auto_evaluated: false,
                 committed_candidate_id: Some(cid),
                 eval_status: Some(EvalStatus::Committed),
+                deduplicated: false,
+                dedup_reason: None,
                 mean_delta: None,
                 usage: parsed_usage,
                 error: None,
@@ -2218,11 +2484,14 @@ fn execute_worker_slot(
                 slot: slot.slot,
                 role: slot.role,
                 parent_id: slot.parent_id.clone(),
+                focus_locus: focus_owned.clone(),
                 lease_token: lease_token.clone(),
                 driver_exit_code: driver_out.exit_code,
                 auto_evaluated: false,
                 committed_candidate_id: None,
                 eval_status: None,
+                deduplicated: false,
+                dedup_reason: None,
                 mean_delta: None,
                 usage: parsed_usage,
                 error: None,
@@ -2255,7 +2524,7 @@ fn execute_worker_slot(
             signature: meta_out.signature.or(Some(auto_name)),
             description: meta_out.description,
             core_operator: meta_out.core_operator,
-            intervention_point: meta_out.intervention_point,
+            intervention_point: meta_out.intervention_point.or_else(|| focus_owned.clone()),
             causal_chain: meta_out.causal_chain,
             target_bottleneck: meta_out.target_bottleneck,
             assumptions: meta_out.assumptions,
@@ -2286,19 +2555,31 @@ fn execute_worker_slot(
             .as_ref()
             .map(|r| r.candidate_id.clone())
             .or(receipt.candidate_id.clone());
+        let is_dedup = matches!(
+            receipt.status,
+            EvalStatus::AdmissionRejected | EvalStatus::AdmissionReview
+        );
 
         Ok(WorkerSlotResult {
             slot: slot.slot,
             role: slot.role,
             parent_id: slot.parent_id.clone(),
+            focus_locus: focus_owned.clone(),
             lease_token: lease_token.clone(),
             driver_exit_code: driver_out.exit_code,
             auto_evaluated: true,
-            committed_candidate_id: committed_id,
+            committed_candidate_id: if receipt.status == EvalStatus::Committed {
+                committed_id
+            } else {
+                None
+            },
             eval_status: Some(receipt.status),
+            deduplicated: is_dedup,
+            dedup_reason: is_dedup.then(|| receipt.message.clone()),
             mean_delta: receipt.mean_delta,
             usage: combined_usage,
-            error: (receipt.status != EvalStatus::Committed).then_some(receipt.message),
+            error: (receipt.status != EvalStatus::Committed && !is_dedup)
+                .then_some(receipt.message),
         })
     })();
 
@@ -2320,16 +2601,133 @@ fn execute_worker_slot(
             slot: slot.slot,
             role: slot.role,
             parent_id: slot.parent_id.clone(),
+            focus_locus: focus_owned,
             lease_token,
             driver_exit_code: None,
             auto_evaluated: false,
             committed_candidate_id: None,
             eval_status: None,
+            deduplicated: false,
+            dedup_reason: None,
             mean_delta: None,
             usage: None,
             error: Some(format!("{err:#}")),
         },
     }
+}
+
+/// Deterministically discover `count` distinct structural focus loci (`<rel_path>::<symbol>`,
+/// file paths, or line regions) across non-protected workspace files, prioritized by lowest
+/// historical touch count so parallel `run-round` workers partition cleanly without collisions.
+fn discover_workspace_focus_loci(
+    workspace_root: &Path,
+    cfg: &HarnessConfig,
+    records: &[LedgerRecord],
+    count: usize,
+) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let protected: BTreeSet<String> = cfg
+        .protected_paths
+        .iter()
+        .map(|p| p.trim_start_matches("./").to_string())
+        .collect();
+
+    let mut touch_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rec in records {
+        if let Some(point) = rec.mechanism.intervention_point.as_deref() {
+            *touch_counts.entry(point.trim().to_string()).or_insert(0) += 1;
+        }
+        if let Some(sketch) = rec.diff_sketch.as_ref() {
+            for hunk in &sketch.hunks {
+                *touch_counts.entry(hunk.file.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let files =
+        collect_non_ignored_rel_files(workspace_root, &cfg.ignore_globs).unwrap_or_default();
+    let candidate_files: Vec<String> = files
+        .into_keys()
+        .filter(|rel| {
+            !protected.contains(rel)
+                && !protected
+                    .iter()
+                    .any(|p| rel.starts_with(&format!("{}/", p.trim_end_matches('/'))))
+        })
+        .collect();
+
+    let mut symbols: Vec<(usize, String)> = Vec::new();
+    for rel in &candidate_files {
+        let full = workspace_root.join(rel);
+        let Ok(text) = fs::read_to_string(&full) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(sym) = extract_top_level_symbol(line) {
+                let locus = format!("{rel}::{sym}");
+                let touches = touch_counts
+                    .get(&locus)
+                    .copied()
+                    .unwrap_or_else(|| touch_counts.get(rel).copied().unwrap_or(0));
+                symbols.push((touches, locus));
+            }
+        }
+    }
+    symbols.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    symbols.dedup_by(|a, b| a.1 == b.1);
+
+    let mut out: Vec<String> = symbols.into_iter().map(|(_, s)| s).take(count).collect();
+    if out.len() < count {
+        let mut ranked_files: Vec<(usize, String)> = candidate_files
+            .iter()
+            .map(|rel| (touch_counts.get(rel).copied().unwrap_or(0), rel.clone()))
+            .collect();
+        ranked_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, rel) in ranked_files {
+            if out.len() >= count {
+                break;
+            }
+            if !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    while out.len() < count {
+        let idx = out.len();
+        if let Some(first_file) = candidate_files.first() {
+            out.push(format!("{first_file}:region-{}", idx + 1));
+        } else {
+            out.push(format!("explore-axis-{idx}"));
+        }
+    }
+    out
+}
+
+/// Extract a top-level function/class/struct symbol name from a source line.
+fn extract_top_level_symbol(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    const PREFIXES: &[&str] = &[
+        "pub fn ",
+        "pub(crate) fn ",
+        "async fn ",
+        "pub async fn ",
+        "fn ",
+        "def ",
+        "async def ",
+        "class ",
+        "pub struct ",
+        "struct ",
+    ];
+    let rest = PREFIXES
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Provision an isolated scratch worktree (git worktree or `--no-git` snapshot copy)
@@ -3104,8 +3502,9 @@ fn run_shell_command_piped(
     }
 }
 
-/// Spawn `program` with `args` using piped stdout/stderr, concurrent drain threads,
-/// timeout enforcement, and cooperative `AtomicBool` cancellation (zero `libc` crate).
+/// Spawn `program` with `args` using piped stdout/stderr, dedicated Unix process group
+/// (`process_group(0)`), concurrent channel-backed drain threads, timeout enforcement,
+/// and cooperative `AtomicBool` cancellation (zero `libc` crate).
 fn run_program_piped(
     program: &str,
     args: &[String],
@@ -3124,6 +3523,11 @@ fn run_program_piped(
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
@@ -3133,19 +3537,22 @@ fn run_program_piped(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_handle = thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+
+    let _out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stdout_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
-    let err_handle = thread::spawn(move || {
+    let _err_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = stderr_pipe {
             let _ = r.read_to_end(&mut buf);
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
 
     let deadline = Duration::from_secs(timeout_secs.max(1));
@@ -3171,8 +3578,23 @@ fn run_program_piped(
         thread::sleep(Duration::from_millis(10));
     }
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let (stdout, stderr) = if cancelled || timed_out {
+        // Bound pipe-drain wait on cancellation/timeout so even a `setsid`-detached
+        // grandchild holding stdout/stderr FDs open can never block abort.
+        (
+            out_rx
+                .recv_timeout(Duration::from_millis(80))
+                .unwrap_or_default(),
+            err_rx
+                .recv_timeout(Duration::from_millis(20))
+                .unwrap_or_default(),
+        )
+    } else {
+        (
+            out_rx.recv().unwrap_or_default(),
+            err_rx.recv().unwrap_or_default(),
+        )
+    };
 
     Ok(ChildExecOutcome {
         exit_code,
@@ -3184,40 +3606,52 @@ fn run_program_piped(
     })
 }
 
-/// Gracefully terminate a child process (and its immediate sub-processes on Unix)
-/// using `kill -TERM` without depending on `libc`, falling back to `child.kill()`.
+/// Signal the child's entire POSIX process group (`pgid = pid`) without relying on
+/// `pkill` process-table enumeration (which is blocked in Seatbelt sandboxes and misses
+/// nested grandchildren).
 fn terminate_child_tree(child: &mut std::process::Child, pid: u32) {
     #[cfg(unix)]
     {
-        let pid_str = pid.to_string();
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-P", &pid_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let pgid_arg = format!("-{pid}");
+        signal_pgid("-TERM", &pgid_arg);
         let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_millis(150) {
+        while wait_start.elapsed() < Duration::from_millis(60) {
             if let Ok(Some(_)) = child.try_wait() {
+                // Ensure any straggler grandchild still in the process group is gone too.
+                signal_pgid("-KILL", &pgid_arg);
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-P", &pid_str])
+        signal_pgid("-KILL", &pgid_arg);
+    }
+    let _ = child.kill();
+    let reap_start = Instant::now();
+    while reap_start.elapsed() < Duration::from_millis(60) {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+fn signal_pgid(signal: &str, neg_pgid: &str) {
+    let bin_ok = Command::new("/bin/kill")
+        .args([signal, neg_pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    if !bin_ok {
+        let _ = Command::new("kill")
+            .args([signal, neg_pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// RAII guard to release an ephemeral lease if `eval_workspace` exits without committing.
@@ -4395,10 +4829,11 @@ fi
         };
         let init = init_workspace(root, cfg, &[InitTarget::Standalone]).unwrap();
 
-        // Tiny shell mutator that reads slot index from $DREAM_RSI_SLOT_JSON, edits src/algo.txt
-        // uniquely per worker, writes $DREAM_RSI_META_OUT, and exits 0 WITHOUT calling eval.
+        // Tiny shell mutator using direct `$DREAM_RSI_SLOT` & `$DREAM_RSI_FOCUS_LOCUS` env vars
+        // (zero fragile grep/PWD parsing), writes `$DREAM_RSI_META_OUT`, and exits 0 without eval.
         let mutator_cmd = r#"
-if grep -q '"slot": 0' "$DREAM_RSI_SLOT_JSON"; then
+[ -n "$DREAM_RSI_FOCUS_LOCUS" ] || exit 9
+if [ "$DREAM_RSI_SLOT" = "0" ]; then
   printf 'line1\nline2\nparam = 9\nline4\n' > src/algo.txt
   printf '{"name":"slot0-fast","signature":"slot0-fast","core_operator":"op-a"}' > "$DREAM_RSI_META_OUT"
 else
@@ -4422,6 +4857,15 @@ fi
         .unwrap();
 
         assert_eq!(report.results.len(), 2);
+        assert_eq!(report.committed_count, 2, "{report:?}");
+        assert_eq!(report.deduplicated_count, 0, "{report:?}");
+        assert_eq!(report.failed_count, 0, "{report:?}");
+        assert!(report.results[0].focus_locus.is_some());
+        assert!(report.results[1].focus_locus.is_some());
+        assert_ne!(
+            report.results[0].focus_locus, report.results[1].focus_locus,
+            "parallel slots must receive disjoint pre-partitioned focus loci"
+        );
         for res in &report.results {
             assert_eq!(res.driver_exit_code, Some(0), "slot failed: {res:?}");
             assert!(
@@ -4429,6 +4873,7 @@ fi
                 "expected Dual Commit auto-eval: {res:?}"
             );
             assert_eq!(res.eval_status, Some(EvalStatus::Committed), "{res:?}");
+            assert!(!res.deduplicated);
             assert!(res.committed_candidate_id.is_some());
         }
 
@@ -4439,6 +4884,127 @@ fi
         assert_eq!(records[0].seq, Some(1));
         assert_eq!(records[1].seq, Some(2));
         assert_eq!(records[1].prev_hash, records[0].record_hash);
+    }
+
+    #[test]
+    fn run_round_identical_patches_commit_first_and_deduplicate_second_without_bench_waste() {
+        let tmp = create_sample_repo(true);
+        let root = tmp.path();
+        let eval_log = root.join("bench_calls.log");
+
+        // Override bench.sh to log every evaluator execution to a file outside git worktree.
+        let bench_script = format!(
+            "#!/bin/sh\necho call >> '{}'\nprintf '{{\"delta\": 6.5, \"value\": 106.5, \"baseline_value\": 100.0}}\\n'\n",
+            eval_log.display()
+        );
+        write_executable_script(&root.join("scripts/bench.sh"), &bench_script);
+        let add = git_command(root)
+            .args(["add", "scripts/bench.sh"])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = git_command(root)
+            .args(["commit", "-m", "log bench calls"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        let cfg = HarnessConfig {
+            task_id: "dup-contract".to_string(),
+            world_id: "world-1".to_string(),
+            evaluator_cmd: "{sealed_evaluator} --seed {seed}".to_string(),
+            evaluator_entrypoint: Some("scripts/bench.sh".to_string()),
+            protected_paths: vec!["scripts/bench.sh".to_string()],
+            seeds: vec!["s0".to_string()],
+            ..HarnessConfig::default()
+        };
+        let init = init_workspace(root, cfg, &[InitTarget::Standalone]).unwrap();
+
+        // Both workers intentionally produce the EXACT same patch (ignoring DREAM_RSI_SLOT).
+        let same_patch_cmd = r#"printf 'line1\nline2\nparam = 9\nline4\n' > src/algo.txt"#;
+
+        let report = run_round(
+            root,
+            RunRoundOptions {
+                workers: 2,
+                round: Some(1),
+                seed: 11,
+                driver: DriverKind::Cmd,
+                cmd: Some(same_patch_cmd.to_string()),
+                worker_timeout_seconds: 30,
+                ..RunRoundOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.committed_count, 1, "{report:?}");
+        assert_eq!(report.deduplicated_count, 1, "{report:?}");
+        assert_eq!(report.failed_count, 0, "{report:?}");
+
+        let dedup_slot = report
+            .results
+            .iter()
+            .find(|r| r.deduplicated)
+            .expect("one slot must be deduplicated");
+        assert_eq!(dedup_slot.eval_status, Some(EvalStatus::AdmissionRejected));
+        assert!(dedup_slot.error.is_none());
+        let reason = dedup_slot.dedup_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("exact_patch_duplicate")
+                || reason.contains("in_flight_sibling_patch_collision")
+                || reason.contains("exact_artifact_duplicate"),
+            "unexpected dedup reason: {reason}"
+        );
+
+        // Only the winning worker executed the single-seed benchmark (zero wasted second run).
+        let calls = fs::read_to_string(&eval_log).unwrap_or_default();
+        assert_eq!(calls.lines().count(), 1, "bench calls log:\n{calls}");
+
+        let records = load_ledger(&init.ledger_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(verify_chain(&records).status, ChainStatus::Valid);
+    }
+
+    #[test]
+    fn init_calibrate_baseline_records_genesis_and_saves_noise_model() {
+        let tmp = create_sample_repo(false);
+        let root = tmp.path();
+        let bench = r#"#!/bin/sh
+case "$DREAM_RSI_SEED" in
+  s0) echo '{"delta": -0.2}' ;;
+  s1) echo '{"delta": 0.1}' ;;
+  s2) echo '{"delta": 0.3}' ;;
+  *)  echo '{"delta": -0.1}' ;;
+esac
+"#;
+        write_executable_script(&root.join("scripts/bench.sh"), bench);
+
+        let cfg = HarnessConfig {
+            task_id: "cold-cal".to_string(),
+            world_id: "world-1".to_string(),
+            evaluator_cmd: "{sealed_evaluator} --seed {seed}".to_string(),
+            evaluator_entrypoint: Some("scripts/bench.sh".to_string()),
+            protected_paths: vec!["scripts/bench.sh".to_string()],
+            seeds: vec![
+                "s0".to_string(),
+                "s1".to_string(),
+                "s2".to_string(),
+                "s3".to_string(),
+            ],
+            no_git: true,
+            ..HarnessConfig::default()
+        };
+        let init = init_workspace(root, cfg, &[InitTarget::Standalone]).unwrap();
+        let cal = calibrate_baseline_noise(root, 4).unwrap();
+        assert_eq!(cal.samples, 4);
+        assert!(cal.noise_model.stdev > 0.0);
+        assert!(cal.noise_model_path.is_file());
+
+        let records = load_ledger(&init.ledger_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].candidate_id, "cold-cal-baseline-cal");
+        assert_eq!(verify_chain(&records).status, ChainStatus::Valid);
     }
 
     #[test]

@@ -1376,8 +1376,8 @@ fn mode_s3_run_round_parallel_workers_dual_commit_contract() {
     let init_report: Value = serde_json::from_slice(&init_out.stdout).unwrap();
     let ledger_path = init_report["ledger_path"].as_str().unwrap();
 
-    // Mutator edits different code paths per worktree slot (w0 vs w1) and exits 0 without calling eval.
-    let mutator_cmd = r#"slot_dir=$(basename "$PWD"); if [ "$slot_dir" = "w0" ]; then printf '\npub fn fast_hash_slot0(v: u64) -> u64 { v.wrapping_mul(2654435761) ^ (v >> 16) }\n' >> src/worker_target.rs; else printf '\npub fn ring_buf_slot1(xs: &[u8]) -> usize { xs.iter().filter(|&&b| b != 0).count() }\n' >> src/worker_target.rs; fi"#;
+    // Mutator branches on direct `$DREAM_RSI_SLOT` env var and exits 0 without calling eval.
+    let mutator_cmd = r#"if [ "$DREAM_RSI_SLOT" = "0" ]; then printf '\npub fn fast_hash_slot0(v: u64) -> u64 { v.wrapping_mul(2654435761) ^ (v >> 16) }\n' >> src/worker_target.rs; else printf '\npub fn ring_buf_slot1(xs: &[u8]) -> usize { xs.iter().filter(|&&b| b != 0).count() }\n' >> src/worker_target.rs; fi"#;
 
     let round_out = Command::cargo_bin("dream-rsi")
         .unwrap()
@@ -1399,11 +1399,19 @@ fn mode_s3_run_round_parallel_workers_dual_commit_contract() {
         String::from_utf8_lossy(&round_out.stderr)
     );
     let report: Value = serde_json::from_slice(&round_out.stdout).unwrap();
+    assert_eq!(report["committed_count"], 2, "{report}");
+    assert_eq!(report["deduplicated_count"], 0, "{report}");
+    assert_eq!(report["failed_count"], 0, "{report}");
     let results = report["results"].as_array().unwrap();
     assert_eq!(results.len(), 2);
+    assert_ne!(
+        results[0]["focus_locus"], results[1]["focus_locus"],
+        "expected disjoint pre-partitioned focus loci: {results:?}"
+    );
     for slot in results {
         assert_eq!(slot["auto_evaluated"], true, "slot={slot}");
         assert_eq!(slot["eval_status"], "committed", "slot={slot}");
+        assert_eq!(slot["deduplicated"], false, "slot={slot}");
         assert!(slot["committed_candidate_id"].as_str().is_some());
     }
     assert_ne!(
@@ -2169,4 +2177,321 @@ fn mcp_stdio_roundtrip_and_multi_dialect_hook_gates() {
         .unwrap();
     assert!(allow_out.status.success());
     assert!(allow_out.stdout.is_empty());
+}
+
+#[test]
+fn mcp_cli_subprocess_cancels_grandchild_sleep_20_promptly() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() { let x = 1; }\n").unwrap();
+    let eval_script = ws.join("scripts/slow_eval.sh");
+    // Spawn nested grandchild `sleep 20` holding stdout open to test full process-group kill.
+    fs::write(
+        &eval_script,
+        "#!/bin/sh\nsh -c 'sleep 20' &\nwait\necho 5.0\n",
+    )
+    .unwrap();
+    make_executable(&eval_script);
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "init",
+            "--dir",
+            ws.to_str().unwrap(),
+            "--task",
+            "mcp-cancel-e2e",
+            "--no-git",
+            "--evaluator-cmd",
+            "{sealed_evaluator} {seed}",
+            "--evaluator-entrypoint",
+            "scripts/slow_eval.sh",
+            "--seeds",
+            "s0",
+        ])
+        .assert()
+        .success();
+
+    // Mutate source so dream_eval passes diff extraction and reaches the slow evaluator.
+    fs::write(ws.join("src/main.rs"), "fn main() { let x = 2; }\n").unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dream-rsi"))
+        .args(["mcp", "--dir", ws.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+
+    let start = Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "dream_eval",
+                "arguments": {"name": "slow-cancel-probe", "signature": "slow-cancel-probe"}
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Send notifications/cancelled WITHOUT closing stdin first; server must abort and flush response.
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 7, "reason": "timeout abort"}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut response_line = String::new();
+    stdout_reader.read_line(&mut response_line).unwrap();
+    let elapsed = start.elapsed();
+
+    drop(stdin);
+    let _ = child.wait();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "real MCP subprocess took too long to cancel: {elapsed:?} (response={response_line:?})"
+    );
+    let resp: Value = serde_json::from_str(response_line.trim()).unwrap();
+    assert_eq!(resp["id"], 7);
+    assert_eq!(resp["result"]["isError"], true);
+    assert_eq!(resp["result"]["structuredContent"]["status"], "cancelled");
+}
+
+#[test]
+fn cold_start_cli_flow_fixes_missing_ledger_minimal_template_boilerplate_and_dream_guard() {
+    let dir = tempdir().unwrap();
+    let ledger = dir.path().join("fresh.jsonl");
+
+    // 1. Missing ledger gives actionable cold-start guidance instead of raw os error 2 only.
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["audit", ledger.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("dream-rsi init --ledger"));
+
+    // 2. `dream-rsi init --ledger` works both with and without `--task` and prints cold-start next steps.
+    let inferred_ledger = dir.path().join("inferred-task.jsonl");
+    let inferred_out = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "init",
+            "--ledger",
+            inferred_ledger.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(inferred_out.status.success());
+    let inferred_json: Value = serde_json::from_slice(&inferred_out.stdout).unwrap();
+    assert_eq!(inferred_json["mode"], "ledger_only");
+    assert_eq!(inferred_json["task_id"], "inferred-task");
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "init",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--task",
+            "cold-task",
+            "--world-id",
+            "world-day-1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("initialized standalone ledger"));
+
+    // 3. `template --profile minimal` now includes explicit mechanism signature -> passes BOTH admit & append!
+    let c1_path = dir.path().join("c1.json");
+    let t1 = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "template",
+            "--profile",
+            "minimal",
+            "--task",
+            "cold-task",
+            "--world-id",
+            "world-day-1",
+            "--round",
+            "1",
+            "--name",
+            "radix-pass",
+        ])
+        .output()
+        .unwrap();
+    assert!(t1.status.success());
+    let mut c1: Value = serde_json::from_slice(&t1.stdout).unwrap();
+    c1["evaluations"][0]["delta"] = serde_json::json!(1.2);
+    fs::write(&c1_path, serde_json::to_string_pretty(&c1).unwrap()).unwrap();
+
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["admit", ledger.to_str().unwrap(), c1_path.to_str().unwrap()])
+        .assert()
+        .code(0)
+        .stdout(predicates::str::contains("Allow"));
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "append",
+            ledger.to_str().unwrap(),
+            c1_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // 4. Two distinct records sharing legacy unedited template placeholder prose do NOT trigger false Review.
+    let c2_path = dir.path().join("c2.json");
+    fs::write(
+        &c2_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "candidate_id": "cold-task-r1-swar-scan",
+            "task_id": "cold-task",
+            "world_id": "world-day-1",
+            "round": 1,
+            "name": "swar-scan",
+            "origin": "new",
+            "mechanism": {
+                "signature": "swar-scan",
+                "description": "concrete algorithmic change",
+                "core_operator": "short operator label",
+                "provenance": "explicit"
+            },
+            "evaluations": [{"id": "c2:e0", "delta": 0.4}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "append",
+            ledger.to_str().unwrap(),
+            c2_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let c3_path = dir.path().join("c3.json");
+    fs::write(
+        &c3_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 2,
+            "candidate_id": "cold-task-r1-arena-pool",
+            "task_id": "cold-task",
+            "world_id": "world-day-1",
+            "round": 1,
+            "name": "arena-pool",
+            "origin": "new",
+            "mechanism": {
+                "signature": "arena-pool",
+                "description": "concrete algorithmic change",
+                "core_operator": "short operator label",
+                "provenance": "explicit"
+            },
+            "evaluations": [{"id": "c3:e0", "delta": -0.2}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["admit", ledger.to_str().unwrap(), c3_path.to_str().unwrap()])
+        .assert()
+        .code(0)
+        .stdout(predicates::str::contains("Allow"));
+    Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "append",
+            ledger.to_str().unwrap(),
+            c3_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // 5. `dream` on 3 Round-1 records enters `cold_start` mode with `fixed` policy (no bogus p=1.0 fit).
+    let dream_out = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args(["dream", ledger.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(dream_out.status.success());
+    let dream_json: Value = serde_json::from_slice(&dream_out.stdout).unwrap();
+    assert_eq!(dream_json["validation_mode"], "cold_start");
+    assert_eq!(dream_json["selected_policy"]["name"], "fixed");
+    assert_eq!(
+        dream_json["next_round_plans"][0]["mode"],
+        "cold_start_calibrate"
+    );
+    assert_eq!(
+        dream_json["next_round_plans"][0]["confidence_tier"],
+        "cold_start_protocol"
+    );
+
+    // 6. `init --calibrate-baseline 4` on an active workspace produces noise.json in one command.
+    let ws_dir = tempdir().unwrap();
+    let ws = ws_dir.path();
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    let bench = ws.join("scripts/bench.sh");
+    fs::write(
+        &bench,
+        "#!/bin/sh\ncase \"$DREAM_RSI_SEED\" in s0) echo 0.1;; s1) echo -0.2;; s2) echo 0.2;; *) echo -0.1;; esac\n",
+    )
+    .unwrap();
+    make_executable(&bench);
+    let init_cal = Command::cargo_bin("dream-rsi")
+        .unwrap()
+        .args([
+            "init",
+            "--dir",
+            ws.to_str().unwrap(),
+            "--task",
+            "cal-ws",
+            "--no-git",
+            "--evaluator-cmd",
+            "{sealed_evaluator} {seed}",
+            "--evaluator-entrypoint",
+            "scripts/bench.sh",
+            "--calibrate-baseline",
+            "4",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_cal.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&init_cal.stderr)
+    );
+    let cal_json: Value = serde_json::from_slice(&init_cal.stdout).unwrap();
+    assert_eq!(cal_json["baseline_calibration"]["samples"], 4);
+    assert!(ws.join(".dream-rsi/noise.json").is_file());
 }

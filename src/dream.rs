@@ -184,8 +184,36 @@ pub fn run_dream(
         split_worlds_chronologically(&filtered, config.train_fraction);
     warnings.extend(split_warnings);
 
+    let numeric_records = filtered
+        .iter()
+        .filter(|record| !record.deltas().is_empty())
+        .count();
+    let max_distinct_rounds = {
+        let mut rounds_by_task: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+        for record in &filtered {
+            rounds_by_task
+                .entry(record.task_id.as_str())
+                .or_default()
+                .insert(record.round);
+        }
+        rounds_by_task
+            .values()
+            .map(BTreeSet::len)
+            .max()
+            .unwrap_or(0)
+    };
+    let is_cold_start = test_worlds == 0 && (max_distinct_rounds < 2 || numeric_records <= 3);
+
     let validation_mode = if test_worlds > 0 && !test.is_empty() {
         "chronological_holdout"
+    } else if is_cold_start {
+        warnings.push(format!(
+            "cold start (records={}, numeric={}, rounds={}): policy grid search bypassed until >= 4 numeric records across >= 2 rounds exist; using safe cold-start exploration protocol",
+            filtered.len(),
+            numeric_records,
+            max_distinct_rounds
+        ));
+        "cold_start"
     } else {
         warnings.push(
             "single world per task: selection is in-sample diagnostic only and cannot prove cross-day generalization"
@@ -233,33 +261,54 @@ pub fn run_dream(
 
     // Rank strictly on train worlds (passing submission guard, highest score,
     // tie-broken by fewer probes). Never peek at test worlds to select.
+    // During cold start, bypass grid selection completely so tiny 1-round / <=3-record
+    // histories do not fabricate a p=1.0 policy. Outside cold start, only override `fixed`
+    // when the best grid policy strictly beats `fixed` on score or saves probes at equal score.
     let mut selected_idx = None;
-    let mut eligible_indices: Vec<usize> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.train_guard != Some(false) && item.train_score.is_some())
-        .map(|(index, _)| index)
-        .collect();
-    eligible_indices.sort_by(|left, right| {
-        let a = &candidates[*left];
-        let b = &candidates[*right];
-        b.train_guard
-            .cmp(&a.train_guard)
-            .then_with(|| {
-                b.train_score
-                    .unwrap_or(f64::NEG_INFINITY)
-                    .total_cmp(&a.train_score.unwrap_or(f64::NEG_INFINITY))
-            })
-            .then_with(|| a.train_probes.cmp(&b.train_probes))
-            .then_with(|| a.policy.name.cmp(&b.policy.name))
-    });
-    if let Some(best) = eligible_indices.first().copied() {
-        selected_idx = Some(best);
-    } else {
-        warnings.push(
-            "no candidate policy passed submission guard with a finite score on train; falling back to fixed baseline"
-                .to_string(),
-        );
+    if !is_cold_start {
+        let mut eligible_indices: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.train_guard != Some(false) && item.train_score.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        eligible_indices.sort_by(|left, right| {
+            let a = &candidates[*left];
+            let b = &candidates[*right];
+            b.train_guard
+                .cmp(&a.train_guard)
+                .then_with(|| {
+                    b.train_score
+                        .unwrap_or(f64::NEG_INFINITY)
+                        .total_cmp(&a.train_score.unwrap_or(f64::NEG_INFINITY))
+                })
+                .then_with(|| a.train_probes.cmp(&b.train_probes))
+                .then_with(|| a.policy.name.cmp(&b.policy.name))
+        });
+        if let Some(best) = eligible_indices.first().copied() {
+            let best_item = &candidates[best];
+            let improves_over_fixed = match (best_item.train_score, fixed_train.score) {
+                (Some(bs), Some(fs)) => {
+                    bs > fs + 1e-9
+                        || ((bs - fs).abs() <= 1e-9 && best_item.train_probes < fixed_train.probes)
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if improves_over_fixed {
+                selected_idx = Some(best);
+            } else {
+                warnings.push(
+                    "no parametric policy improved over fixed baseline on train; keeping fixed baseline"
+                        .to_string(),
+                );
+            }
+        } else {
+            warnings.push(
+                "no candidate policy passed submission guard with a finite score on train; falling back to fixed baseline"
+                    .to_string(),
+            );
+        }
     }
 
     let selected_policy = selected_idx
@@ -324,6 +373,7 @@ pub fn run_dream(
                 replay.max_confirmations_per_candidate,
                 replay.noise.as_ref(),
                 config,
+                is_cold_start,
             );
             if plan_is_validated {
                 plan.confidence_tier = "validated".to_string();
@@ -403,6 +453,7 @@ fn selected_permutation_pvalue(
 }
 
 /// Prefix-safe next-round grid planner modeled after Dream-RSI `plan_grid`.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_next_round_for_task(
     records: &[LedgerRecord],
     task_id: &str,
@@ -411,12 +462,17 @@ pub fn plan_next_round_for_task(
     max_confirmations: usize,
     noise: Option<&NoiseModel>,
     config: &DreamConfig,
+    cold_start: bool,
 ) -> NextRoundPlan {
     let planned_looks = max_confirmations.saturating_add(1).max(1);
     let task_records: Vec<&LedgerRecord> = records
         .iter()
         .filter(|record| record.task_id == task_id)
         .collect();
+    let task_numeric = task_records
+        .iter()
+        .filter(|record| !record.deltas().is_empty())
+        .count();
     let mut by_round: BTreeMap<u32, Vec<&LedgerRecord>> = BTreeMap::new();
     for record in &task_records {
         by_round.entry(record.round).or_default().push(*record);
@@ -477,6 +533,39 @@ pub fn plan_next_round_for_task(
 
     let hard_max = config.hard_max_width.max(1);
     let fallback = config.fallback_width.max(1).min(hard_max);
+
+    if cold_start {
+        let mode = if noise.is_none() {
+            "cold_start_calibrate"
+        } else {
+            "cold_start_explore"
+        };
+        let recommended_confirmations = if noise.is_none() {
+            1
+        } else {
+            pending_confirmations.min(2)
+        };
+        let recommended_repair_slots = usize::from(repairable > 0);
+        let reason = format!(
+            "cold start ({task_numeric} numeric record(s) across {} round(s)): run {fallback} diverse initial probes and collect >= 3 paired baseline replicates for `dream-rsi calibrate` before trusting policy narrowing; pending_confirm={pending_confirmations}; repairable={repairable}",
+            by_round.len()
+        );
+        return NextRoundPlan {
+            task_id: task_id.to_string(),
+            mode: mode.to_string(),
+            confidence_tier: "cold_start_protocol".to_string(),
+            recommended_new_probes: fallback,
+            recommended_confirmations,
+            recommended_repair_slots,
+            recommended_beta: 1.0,
+            plateau_rounds,
+            pending_confirmations,
+            recent_duplicate_rate,
+            protocol_diff: None,
+            reason,
+        };
+    }
+
     let (mode, recommended_new_probes, base_beta, mode_note) = if policy
         .plateau_rest_after
         .is_some_and(|rest_at| plateau_rounds == rest_at)
@@ -695,5 +784,31 @@ mod tests {
             .expect("sndr_diagnostic must be populated when selection_propensity is present");
         assert_eq!(sndr.logged_samples, 20);
         assert_eq!(sndr.scope_label, crate::archive::SNDR_SCOPE_LABEL);
+    }
+
+    #[test]
+    fn three_round1_records_trigger_cold_start_protocol_instead_of_bogus_p1_policy() {
+        let records = vec![
+            world_record("r1-a", "w1", 1, 1, 0, 1.2, false),
+            world_record("r1-b", "w1", 1, 1, 1, -0.4, true),
+            world_record("r1-c", "w1", 1, 1, 2, 0.3, false),
+        ];
+        let report = run_dream(
+            &records,
+            None,
+            &ReplayConfig::default(),
+            &DreamConfig {
+                permutations: 10,
+                ..DreamConfig::default()
+            },
+        );
+        assert_eq!(report.validation_mode, "cold_start");
+        assert_eq!(report.selected_policy.name, "fixed");
+        assert!(report.candidates.iter().all(|c| c.p_value.is_none()));
+        assert_eq!(report.next_round_plans.len(), 1);
+        let plan = &report.next_round_plans[0];
+        assert_eq!(plan.mode, "cold_start_calibrate");
+        assert_eq!(plan.confidence_tier, "cold_start_protocol");
+        assert_eq!(plan.recommended_beta, 1.0);
     }
 }

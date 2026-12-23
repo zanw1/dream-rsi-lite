@@ -148,6 +148,21 @@ pub fn decide_admission(
         };
     };
 
+    if is_template_placeholder_identity(&candidate.name)
+        || is_template_placeholder_identity(&signature_value)
+    {
+        reasons.push(
+            "unedited_template_placeholder_signature: replace 'name' and 'mechanism.signature' with a real mechanism label (or pass --name/--sig to 'dream-rsi template')"
+                .to_string(),
+        );
+    }
+    if has_template_placeholder_prose(&candidate.mechanism) {
+        info.push(
+            "ignored_unedited_template_placeholder_prose (stock template descriptions excluded from overlap scoring)"
+                .to_string(),
+        );
+    }
+
     let parent = candidate.parent_id.as_deref().and_then(|parent_id| {
         records.iter().find(|record| {
             record.task_id == candidate.task_id
@@ -544,6 +559,47 @@ fn id_tokens_pair(name: &str, signature: &str) -> BTreeSet<String> {
     set
 }
 
+/// Detect stock unmodified identity strings emitted by `dream-rsi template`.
+pub fn is_template_placeholder_identity(input: &str) -> bool {
+    let Some(norm) = normalize_text(input) else {
+        return false;
+    };
+    matches!(
+        norm.as_str(),
+        "replacewithmechanismname" | "normalizedmechanismsignature" | "replacewithuniquesignature"
+    )
+}
+
+/// Detect stock unmodified prose placeholders emitted by `dream-rsi template` so
+/// copying a template without rewriting optional prose does not trigger false
+/// `description_overlap` review collisions.
+pub fn is_template_placeholder_prose(input: &str) -> bool {
+    let lowered = input.trim().to_ascii_lowercase();
+    matches!(
+        lowered.as_str(),
+        "concrete algorithmic change"
+            | "short operator label"
+            | "where it intervenes"
+            | "why it should improve the target metric"
+            | "primary bottleneck"
+            | "same evaluator"
+            | "tag1"
+    )
+}
+
+fn has_template_placeholder_prose(mechanism: &MechanismRecord) -> bool {
+    [
+        mechanism.description.as_deref(),
+        mechanism.core_operator.as_deref(),
+        mechanism.causal_chain.as_deref(),
+        mechanism.intervention_point.as_deref(),
+        mechanism.target_bottleneck.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_template_placeholder_prose)
+}
+
 fn description_tokens(mechanism: &MechanismRecord) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     for field in [
@@ -555,7 +611,9 @@ fn description_tokens(mechanism: &MechanismRecord) -> BTreeSet<String> {
     .into_iter()
     .flatten()
     {
-        set.extend(tokens(field));
+        if !is_template_placeholder_prose(field) {
+            set.extend(tokens(field));
+        }
     }
     set
 }
@@ -563,7 +621,13 @@ fn description_tokens(mechanism: &MechanismRecord) -> BTreeSet<String> {
 fn mechanism_tokens(name: &str, signature: &str, mechanism: &MechanismRecord) -> BTreeSet<String> {
     let mut output = tokens(name);
     output.extend(mechanism_core_tokens(signature, mechanism));
-    output.extend(mechanism.tags.iter().flat_map(|tag| tokens(tag)));
+    output.extend(
+        mechanism
+            .tags
+            .iter()
+            .filter(|tag| !is_template_placeholder_prose(tag))
+            .flat_map(|tag| tokens(tag)),
+    );
     output
 }
 
@@ -571,7 +635,9 @@ fn mechanism_core_tokens(signature: &str, mechanism: &MechanismRecord) -> BTreeS
     let mut output = BTreeSet::new();
     output.extend(tokens(signature));
     if let Some(description) = mechanism.description.as_deref() {
-        output.extend(tokens(description));
+        if !is_template_placeholder_prose(description) {
+            output.extend(tokens(description));
+        }
     }
     for field in [
         mechanism.intervention_point.as_deref(),
@@ -582,12 +648,15 @@ fn mechanism_core_tokens(signature: &str, mechanism: &MechanismRecord) -> BTreeS
     .into_iter()
     .flatten()
     {
-        output.extend(tokens(field));
+        if !is_template_placeholder_prose(field) {
+            output.extend(tokens(field));
+        }
     }
     output.extend(
         mechanism
             .assumptions
             .iter()
+            .filter(|assumption| !is_template_placeholder_prose(assumption))
             .flat_map(|assumption| tokens(assumption)),
     );
     output
@@ -1137,5 +1206,41 @@ mod tests {
                 .any(|w| w.starts_with("matches_retired_failure_nogood:")),
             "{repaired:?}"
         );
+    }
+
+    #[test]
+    fn unedited_template_boilerplate_prose_does_not_trigger_false_description_overlap() {
+        let mut prev = current_test_record("c1", "radix-histogram");
+        prev.mechanism.signature = Some("radix-histogram".to_string());
+        prev.mechanism.description = Some("concrete algorithmic change".to_string());
+        prev.mechanism.core_operator = Some("short operator label".to_string());
+        prev.mechanism.intervention_point = Some("where it intervenes".to_string());
+        prev.mechanism.causal_chain = Some("why it should improve the target metric".to_string());
+        prev.mechanism.provenance = MechanismProvenance::Explicit;
+
+        let mut cand = intake("swar-colon-scan", Origin::New);
+        cand.mechanism.signature = Some("swar-colon-scan".to_string());
+        cand.mechanism.description = Some("concrete algorithmic change".to_string());
+        cand.mechanism.core_operator = Some("short operator label".to_string());
+        cand.mechanism.intervention_point = Some("where it intervenes".to_string());
+        cand.mechanism.causal_chain = Some("why it should improve the target metric".to_string());
+
+        let decision = decide_admission(&[prev], &cand, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Allow, "{decision:?}");
+        assert!(decision.near_matches.is_empty(), "{decision:?}");
+        assert!(decision
+            .info
+            .iter()
+            .any(|msg| msg.contains("ignored_unedited_template_placeholder_prose")));
+
+        // Leaving identity placeholders unedited is rejected with clear actionable guidance.
+        let mut bad_placeholder = intake("replace-with-mechanism-name", Origin::New);
+        bad_placeholder.mechanism.signature = Some("normalized-mechanism-signature".to_string());
+        let rejected = decide_admission(&[], &bad_placeholder, &AdmissionPolicy::default());
+        assert_eq!(rejected.status, AdmissionStatus::Reject, "{rejected:?}");
+        assert!(rejected
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("unedited_template_placeholder_signature")));
     }
 }

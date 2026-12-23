@@ -59,6 +59,13 @@ impl CancelRegistry {
         }
     }
 
+    /// Trigger cancellation for every currently active in-flight request.
+    fn cancel_all(&mut self) {
+        for flag in self.active.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Remove `key` once its tool call completes.
     fn unregister(&mut self, key: &str) {
         self.active.remove(key);
@@ -125,11 +132,21 @@ where
             };
 
             let method = msg.get("method").and_then(Value::as_str);
-            if method == Some("notifications/cancelled") {
-                if let Some(req_id) = msg.get("params").and_then(|p| p.get("requestId")) {
-                    let key = canonical_id_key(req_id);
-                    if let Ok(mut reg) = reader_cancels.lock() {
+            if matches!(
+                method,
+                Some("notifications/cancelled" | "$/cancelRequest" | "notifications/cancel")
+            ) {
+                let req_id = msg.get("params").and_then(|p| {
+                    p.get("requestId")
+                        .or_else(|| p.get("request_id"))
+                        .or_else(|| p.get("id"))
+                });
+                if let Ok(mut reg) = reader_cancels.lock() {
+                    if let Some(id_val) = req_id.filter(|v| !v.is_null()) {
+                        let key = canonical_id_key(id_val);
                         reg.cancel(&key);
+                    } else {
+                        reg.cancel_all();
                     }
                 }
                 continue;
@@ -834,9 +851,9 @@ fn tool_error(message: String) -> Value {
 
 fn canonical_id_key(id: &Value) -> String {
     match id {
-        Value::String(s) => format!("s:{s}"),
-        Value::Number(n) => format!("n:{n}"),
-        other => format!("o:{other}"),
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -1173,8 +1190,9 @@ mod tests {
 
     #[test]
     fn mcp_notifications_cancelled_terminates_in_flight_dream_eval() {
-        // Slow evaluator that sleeps 20s if not cancelled.
-        let tmp = setup_no_git_workspace("#!/bin/sh\nsleep 20\necho 5.0\n");
+        // Slow evaluator spawning a nested grandchild subshell (`sh -c "sleep 20"`) that
+        // keeps stdout/stderr pipes open unless the entire process group is killed.
+        let tmp = setup_no_git_workspace("#!/bin/sh\nsh -c 'sleep 20' &\nwait\necho 5.0\n");
         let root = tmp.path().to_path_buf();
         fs::write(root.join("src/main.rs"), b"fn main() { let x = 99; }\n").unwrap();
 
@@ -1193,10 +1211,11 @@ mod tests {
         });
 
         let start = std::time::Instant::now();
+        // Use numeric JSON-RPC id (42) and cancel via string "42" to verify canonical normalization.
         tx.send(
             serde_json::to_string(&json!({
                 "jsonrpc": "2.0",
-                "id": "eval-cancel-1",
+                "id": 42,
                 "method": "tools/call",
                 "params": {
                     "name": "dream_eval",
@@ -1210,14 +1229,14 @@ mod tests {
         )
         .unwrap();
 
-        // Give the evaluator a moment to spawn, then send notifications/cancelled!
+        // Give the evaluator + grandchild a moment to spawn, then send notifications/cancelled!
         thread::sleep(std::time::Duration::from_millis(120));
         tx.send(
             serde_json::to_string(&json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/cancelled",
                 "params": {
-                    "requestId": "eval-cancel-1",
+                    "requestId": "42",
                     "reason": "user aborted"
                 }
             }))
@@ -1229,8 +1248,8 @@ mod tests {
         server.join().unwrap();
         let elapsed = start.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "cancelled dream_eval should abort promptly, took {elapsed:?}"
+            elapsed < std::time::Duration::from_secs(2),
+            "cancelled dream_eval should abort promptly (<2s), took {elapsed:?}"
         );
 
         let raw = String::from_utf8(sink.inner.lock().unwrap().clone()).unwrap();
@@ -1240,7 +1259,7 @@ mod tests {
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .collect();
         assert_eq!(frames.len(), 1, "frames={frames:?}");
-        assert_eq!(frames[0]["id"], json!("eval-cancel-1"));
+        assert_eq!(frames[0]["id"], json!(42));
         assert_eq!(frames[0]["result"]["isError"], json!(true));
         assert_eq!(
             frames[0]["result"]["structuredContent"]["status"],

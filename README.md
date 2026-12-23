@@ -68,15 +68,37 @@ dream-rsi init --no-git --task my-kernel --evaluator-cmd "sh ./eval.sh" --evalua
 dream-rsi eval --name dual-lane-rotate --sig dual-lane-rotate-v1
 ```
 
-### Mode S3：多 Worker 并行工作树 + 双提交契约（`run-round`）
+### Mode S3：多 Worker 并行工作树 + 预分工避重与双提交契约（`run-round`）
+
+`run-round` 在拉起并行 Worker 前会先做两层结构分工避重，并在落账阶段执行明确的去重契约：
+
+1. **预先分工避重**：
+   - 有历史档案时，`allocate_parents` 无放回优先分配不同的 Niche-Elite / Repair / Combination 父节点，避免重复分派无条件 `GEN`；
+   - 冷启动或多 `GEN` 槽位时，自动扫描非受保护源码符号/文件并按历史触达次数升序分配互不重叠的 `focus_locus`，向每个 Worker 注入环境变量 `DREAM_RSI_SLOT`、`DREAM_RSI_WORKERS`、`DREAM_RSI_FOCUS_LOCUS`、`DREAM_RSI_PEER_LOCI`，并在 `brief.md` 写入客观的 `Parallel Slot Partition` 区块。
+2. **双提交与同补丁去重契约**：
+   - 每个 Worker 既可主动调 `dream-rsi eval` / MCP `dream_eval`，也可改完文件直接 `exit 0` 由监管器自动接管 `eval`；
+   - 若两个 Worker 产出**不同补丁**：两者均进入 `Committed`（`committed_count=2, deduplicated_count=0`）；
+   - 若两个 Worker 仍产出**完全相同补丁**：首个抢到锁的 Worker 正常 `Committed`，第二个在跑基准前即被去重硬门拦截（`eval_status=AdmissionRejected`, `deduplicated=true`, `failed_count=0`, `seeds_run=0`），省下 100% 重复基准算力且账本哈希链严格保持 1 条有效记录。
 
 ```bash
-# 2 个隔离 scratch worktree 并行运行自定义突变脚本；若脚本改完文件直接 exit 0 而未主动调 eval，监管器自动接管事务评测与锁保护入账
+# 2 个隔离 scratch worktree 并行运行自定义突变脚本（可直接读取 $DREAM_RSI_SLOT / $DREAM_RSI_FOCUS_LOCUS）
 dream-rsi run-round --workers 2 --cmd "./scripts/my_mutator.sh" --driver standalone --json
 
 # 校验并发写入后的 SHA-256 哈希链
 dream-rsi validate .git/dream-rsi/ledger.v2.jsonl
 ```
+
+### 新任务冷启动速查（零历史空账起步）
+
+- **自动工作区一步冷启动（推荐）**：`dream-rsi init --task my-task --evaluator-cmd "sh ./scripts/eval.sh --seed {seed}" --evaluator-entrypoint scripts/eval.sh --calibrate-baseline 4` 一次性建账、密封评测脚本、跑 4 次基线复测并生成 `noise.json`。
+- **纯手工账本起步（无需配置评测命令）**：
+  ```bash
+  dream-rsi init --ledger ledger.jsonl --task my-task --world-id world-day-1
+  dream-rsi template --profile minimal --task my-task --round 1 --name radix-pass > c1.json
+  dream-rsi admit ledger.jsonl c1.json   # minimal 模板自带显式机制签名，可直接过 admit
+  dream-rsi append ledger.jsonl c1.json
+  # 冷启动期（<2 轮或 <=3 条数值记录）运行 dream 会自动进入 cold_start 模式，保持 fixed 策略并给出宽探针+标定建议
+  ```
 
 ---
 

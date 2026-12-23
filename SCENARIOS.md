@@ -8,6 +8,12 @@
 - 历史中既有继续深化的孩子，也有完全新开的路线族；
 - 需要减少重复阅读、重复路线和噪声带复测。
 
+## 新任务冷启动闭环（空账起步）
+
+1. **有自动评测脚本（推荐一步起步）**：运行 `dream-rsi init --task <id> --evaluator-cmd "<cmd>" --evaluator-entrypoint <script> --calibrate-baseline 4`，一次性密封评测脚本、建账并自动完成 4 次基线复测生成 `noise.json`。
+2. **纯离线/手工记账起步**：运行 `dream-rsi init --ledger ledger.jsonl --task <id>` 建空账（或在 `append` 首条记录时自动建账）；用 `dream-rsi template --profile minimal --task <id> --round 1 --name <mech>` 生成同时兼容 `admit` 与 `append` 的记录；未修改的模板占位描述语不会触发虚假的 `description_overlap` 复核。
+3. **冷启动期 `dream` 守卫**：当单世界历史少于 2 轮或数值记录 `<= 3` 条时，`dream` 自动进入 `cold_start` 模式，保持 `fixed` 基线策略并输出 `cold_start_calibrate` / `cold_start_explore` 宽探针与基线标定计划，避免在极小样本上过拟合出 `p = 1.0` 的伪策略。
+
 ## 典型每日闭环
 
 1. 代理（如 `pi`）只读取 `dream-rsi brief` 生成的四区有界纯事实状态包（不注入 `rounds.md` 全文或语义方向处方）。

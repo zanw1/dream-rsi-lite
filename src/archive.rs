@@ -541,6 +541,7 @@ pub fn allocate_parents(
         &virtual_children,
         &used_elites,
         gen_utility,
+        true,
     );
     let mut arm_probabilities = BTreeMap::new();
     for (idx, prob) in &initial_probs {
@@ -552,18 +553,23 @@ pub fn allocate_parents(
     }
 
     let mut slots = Vec::with_capacity(workers);
+    let mut gen_picks = 0usize;
     for slot_idx in 0..workers {
+        let has_unused_elites = used_elites.iter().any(|used| !*used);
+        let allow_gen = gen_picks == 0 || !has_unused_elites;
         let probs = compute_arm_probabilities(
             archive,
             &base_sigmoids,
             &virtual_children,
             &used_elites,
             gen_utility,
+            allow_gen,
         );
         let (chosen_arm, chosen_prob) = sample_categorical(&mut rng, &probs);
         let propensity = chosen_prob.clamp(propensity_floor, 1.0);
 
         if chosen_arm == occupied {
+            gen_picks += 1;
             slots.push(ParentSlot {
                 slot: slot_idx,
                 role: Origin::New,
@@ -780,6 +786,7 @@ fn compute_arm_probabilities(
     virtual_children: &[usize],
     used_elites: &[bool],
     gen_utility: f64,
+    allow_gen: bool,
 ) -> Vec<(usize, f64)> {
     let occupied = archive.elites.len();
     let mut raw_arms: Vec<(usize, f64)> = Vec::new();
@@ -793,8 +800,10 @@ fn compute_arm_probabilities(
         let weight = (base_sigmoids[idx] * hazard).max(1e-9);
         raw_arms.push((idx, weight));
     }
-    // Always include the virtual GEN arm so extra workers never duplicate an elite parent.
-    raw_arms.push((occupied, gen_utility.max(1e-6)));
+    // Include virtual GEN when allowed or when all niche elites have already been assigned.
+    if allow_gen || raw_arms.is_empty() {
+        raw_arms.push((occupied, gen_utility.max(1e-6)));
+    }
 
     let m = raw_arms.len();
     let sum_raw: f64 = raw_arms.iter().map(|(_, w)| *w).sum();
