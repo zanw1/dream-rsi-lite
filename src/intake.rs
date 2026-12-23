@@ -2,9 +2,14 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diff_sketch::{
+    build_idf_map, derive_failure_nogoods, locus_overlap, sorted_containment, sorted_jaccard,
+    weighted_jaccard,
+};
 use crate::model::{
     deserialize_null_default, identifier_tokens, is_generic_placeholder_name, normalize_text,
-    stable_id, tokens, LedgerRecord, MechanismProvenance, MechanismRecord, Origin,
+    stable_id, tokens, DiffSketch, FailureConstraintKind, LedgerRecord, MechanismProvenance,
+    MechanismRecord, Origin,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,6 +36,8 @@ pub struct CandidateIntake {
     pub artifact_hash: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_sketch: Option<DiffSketch>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -167,6 +174,13 @@ pub fn decide_admission(
     );
     let candidate_norm_name = normalize_text(&candidate.name);
     let threshold = policy.near_threshold.clamp(0.0, 1.0);
+    let historical_sketches: Vec<&DiffSketch> = records
+        .iter()
+        .filter(|record| record.task_id == candidate.task_id)
+        .filter_map(|record| record.diff_sketch.as_ref())
+        .collect();
+    let idf_map = build_idf_map(&historical_sketches);
+    let mut needs_nogood_review = false;
 
     for record in records
         .iter()
@@ -175,6 +189,9 @@ pub fn decide_admission(
         let same_world = record.world_id == candidate.world_id;
         let record_signature = record.mechanism.normalized_signature(&record.name);
         let record_norm_name = normalize_text(&record.name);
+        let intentional_variant = matches!(candidate.origin, Origin::Repair | Origin::Refine)
+            && candidate.parent_id.as_deref() == Some(record.candidate_id.as_str());
+
         if candidate.artifact_hash.is_some() && candidate.artifact_hash == record.artifact_hash {
             if same_world {
                 exact_artifact_matches.push(record.candidate_id.clone());
@@ -183,6 +200,92 @@ pub fn decide_admission(
                     "artifact_hash_seen_in_other_world:{}",
                     record.candidate_id
                 ));
+            }
+        }
+
+        if let (Some(cand_sketch), Some(rec_sketch)) =
+            (candidate.diff_sketch.as_ref(), record.diff_sketch.as_ref())
+        {
+            let exact_patch = !cand_sketch.patch_sha256.is_empty()
+                && cand_sketch.patch_sha256 == rec_sketch.patch_sha256;
+            if exact_patch {
+                if same_world {
+                    exact_artifact_matches.push(record.candidate_id.clone());
+                    reasons.push(format!(
+                        "exact_patch_duplicate_in_same_world:{}",
+                        record.candidate_id
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "patch_sha256_seen_in_other_world:{}",
+                        record.candidate_id
+                    ));
+                }
+            } else if !intentional_variant {
+                let loc = locus_overlap(&cand_sketch.hunks, &rec_sketch.hunks);
+                let skel =
+                    weighted_jaccard(&cand_sketch.winnow_skel, &rec_sketch.winnow_skel, &idf_map);
+                let lit = sorted_jaccard(&cand_sketch.winnow_lit, &rec_sketch.winnow_lit);
+                let cont = sorted_containment(&cand_sketch.winnow_skel, &rec_sketch.winnow_skel);
+
+                if is_new_origin && loc >= 0.50 && skel >= 0.88 && lit >= 0.88 {
+                    reasons.push(format!(
+                        "structural_type2_code_clone:{}",
+                        record.candidate_id
+                    ));
+                    let entry = NearMatch {
+                        candidate_id: record.candidate_id.clone(),
+                        name: record.name.clone(),
+                        similarity: skel,
+                        same_world,
+                        channel: "diff_winnow_clone".to_string(),
+                        rejected: record.rejected,
+                        fail_class: record.fail_class.clone(),
+                        matched_signature: record_signature.clone(),
+                    };
+                    all_scored.push(entry.clone());
+                    near_matches.push(entry);
+                } else if is_new_origin
+                    && candidate.parent_id.is_none()
+                    && loc >= 0.50
+                    && skel >= 0.85
+                    && lit < 0.85
+                {
+                    let msg = format!(
+                        "unattributed_parameter_sweep_requires_refine_parent:{}",
+                        record.candidate_id
+                    );
+                    if policy.strict_near {
+                        reasons.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                    let entry = NearMatch {
+                        candidate_id: record.candidate_id.clone(),
+                        name: record.name.clone(),
+                        similarity: skel,
+                        same_world,
+                        channel: "diff_param_sweep".to_string(),
+                        rejected: record.rejected,
+                        fail_class: record.fail_class.clone(),
+                        matched_signature: record_signature.clone(),
+                    };
+                    all_scored.push(entry.clone());
+                    near_matches.push(entry);
+                } else if skel >= 0.60 || cont >= 0.85 {
+                    let entry = NearMatch {
+                        candidate_id: record.candidate_id.clone(),
+                        name: record.name.clone(),
+                        similarity: skel.max(cont),
+                        same_world,
+                        channel: "diff_winnow_skel".to_string(),
+                        rejected: record.rejected,
+                        fail_class: record.fail_class.clone(),
+                        matched_signature: record_signature.clone(),
+                    };
+                    all_scored.push(entry.clone());
+                    near_matches.push(entry);
+                }
             }
         }
 
@@ -216,8 +319,6 @@ pub fn decide_admission(
         if record_signature.is_none() && record_norm_name.is_none() {
             continue;
         }
-        let intentional_variant = matches!(candidate.origin, Origin::Repair | Origin::Refine)
-            && candidate.parent_id.as_deref() == Some(record.candidate_id.as_str());
         if intentional_variant {
             continue;
         }
@@ -237,6 +338,29 @@ pub fn decide_admission(
             all_scored.push(entry.clone());
             if similarity >= threshold && !explicit_exact {
                 near_matches.push(entry);
+            }
+        }
+    }
+
+    if let Some(cand_sketch) = candidate.diff_sketch.as_ref() {
+        if !matches!(candidate.origin, Origin::Repair) {
+            let nogoods = derive_failure_nogoods(records, &candidate.task_id, &candidate.world_id);
+            let mut reported_kinds = BTreeSet::new();
+            for ng in nogoods {
+                if !ng.winnow_core.is_empty()
+                    && sorted_containment(&ng.winnow_core, &cand_sketch.winnow_skel) >= 0.80
+                {
+                    let kind_label = failure_constraint_kind_str(ng.kind);
+                    if reported_kinds.insert(kind_label) {
+                        let msg = format!("matches_retired_failure_nogood:{kind_label}");
+                        if policy.strict_near {
+                            reasons.push(msg);
+                        } else {
+                            warnings.push(msg);
+                            needs_nogood_review = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -261,6 +385,7 @@ pub fn decide_admission(
     exact_signature_matches.sort();
     legacy_signature_matches.sort();
     exact_artifact_matches.sort();
+    exact_artifact_matches.dedup();
 
     if !exact_artifact_matches.is_empty() {
         reasons.push("exact_artifact_duplicate_in_same_world".to_string());
@@ -309,7 +434,7 @@ pub fn decide_admission(
     let needs_legacy_review = !legacy_signature_matches.is_empty() && is_new_origin;
     let status = if !reasons.is_empty() {
         AdmissionStatus::Reject
-    } else if !near_matches.is_empty() || needs_legacy_review {
+    } else if !near_matches.is_empty() || needs_legacy_review || needs_nogood_review {
         AdmissionStatus::Review
     } else {
         AdmissionStatus::Allow
@@ -468,6 +593,16 @@ fn mechanism_core_tokens(signature: &str, mechanism: &MechanismRecord) -> BTreeS
     output
 }
 
+fn failure_constraint_kind_str(kind: FailureConstraintKind) -> &'static str {
+    match kind {
+        FailureConstraintKind::InvariantViolated => "invariant_violated",
+        FailureConstraintKind::RegimeRegression => "regime_regression",
+        FailureConstraintKind::ResourceCeiling => "resource_ceiling",
+        FailureConstraintKind::NegativeEpistasis => "negative_epistasis",
+        FailureConstraintKind::NoiseFloorSaturated => "noise_floor_saturated",
+    }
+}
+
 fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
     let union = left.union(right).count();
     if union == 0 {
@@ -502,6 +637,7 @@ mod tests {
             },
             artifact_hash: None,
             source: None,
+            diff_sketch: None,
         }
     }
 
@@ -650,5 +786,356 @@ mod tests {
             .info
             .iter()
             .any(|msg| msg.contains("artifact_hash_missing")));
+    }
+
+    #[test]
+    fn type2_rename_with_comments_and_rewritten_prose_is_hard_rejected() {
+        use crate::diff_sketch::extract_diff_sketch;
+
+        let patch_orig = r#"diff --git a/src/group.rs b/src/group.rs
+--- a/src/group.rs
++++ b/src/group.rs
+@@ -78,20 +78,20 @@ fn group_keys() {
+ // baseline context
+-let fallback = slow_map(input);
++let mask = capacity - 1;
++let mut slot = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & mask;
++while table[slot] != 0 {
++    if table[slot] == key {
++        counts[slot] += 1;
++        return slot;
++    }
++    slot = (slot + 1) & mask;
++}
++table[slot] = key;
++counts[slot] = 1;
+"#;
+
+        let patch_clone = r#"diff --git a/src/group.rs b/src/group.rs
+--- a/src/group.rs
++++ b/src/group.rs
+@@ -78,20 +78,24 @@ fn group_keys() {
+ // completely different comment and rewritten identifiers
+-let fallback = old_code(src);
++/* Rebranded associative bucket probing */
++let bitmask = table_cap - 1; // power of two mask
++let mut pos = (probe_key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & bitmask;
++while buckets[pos] != 0 {
++    // inspect occupant
++    if buckets[pos] == probe_key {
++        tally[pos] += 1;
++        return pos;
++    }
++    pos = (pos + 1) & bitmask;
++}
++buckets[pos] = probe_key;
++tally[pos] = 1;
+"#;
+
+        let sketch_orig = extract_diff_sketch(patch_orig, Some("base-v1"));
+        let sketch_clone = extract_diff_sketch(patch_clone, Some("base-v1"));
+
+        assert_eq!(
+            sorted_jaccard(&sketch_orig.winnow_skel, &sketch_clone.winnow_skel),
+            1.0
+        );
+        assert_eq!(
+            sorted_jaccard(&sketch_orig.winnow_lit, &sketch_clone.winnow_lit),
+            1.0
+        );
+        assert_eq!(locus_overlap(&sketch_orig.hunks, &sketch_clone.hunks), 1.0);
+
+        let mut existing = current_test_record("old-hash", "linear-probe-table");
+        existing.mechanism.signature = Some("open-addressing-linear-probe".to_string());
+        existing.mechanism.description =
+            Some("open addressing hash table with linear probing".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+        existing.diff_sketch = Some(sketch_orig);
+
+        // Completely unrelated prose trying to disguise a Type-2 code clone.
+        let mut candidate = intake("quantum-spectral-index", Origin::New);
+        candidate.mechanism.signature = Some("quantum-spectral-index".to_string());
+        candidate.mechanism.description =
+            Some("novel algebraic projection for fast sparse aggregation".to_string());
+        candidate.diff_sketch = Some(sketch_clone);
+
+        let decision = decide_admission(&[existing], &candidate, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Reject, "{decision:?}");
+        assert!(decision
+            .reasons
+            .iter()
+            .any(|r| r == "structural_type2_code_clone:old-hash"));
+        assert!(decision
+            .near_matches
+            .iter()
+            .any(|m| m.channel == "diff_winnow_clone" && m.candidate_id == "old-hash"));
+    }
+
+    #[test]
+    fn distinct_radix_sort_at_same_hotspot_lines_78_to_97_is_allowed() {
+        use crate::diff_sketch::extract_diff_sketch;
+
+        let hash_table_patch = r#"diff --git a/src/group.rs b/src/group.rs
+--- a/src/group.rs
++++ b/src/group.rs
+@@ -78,20 +78,20 @@ fn aggregate_hotspot() {
+-let old = baseline_group(records);
++let mask = capacity - 1;
++let mut slot = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & mask;
++while table[slot] != 0 {
++    if table[slot] == key {
++        counts[slot] += 1;
++        return slot;
++    }
++    slot = (slot + 1) & mask;
++}
++table[slot] = key;
++counts[slot] = 1;
+"#;
+
+        let radix_sort_patch = r#"diff --git a/src/group.rs b/src/group.rs
+--- a/src/group.rs
++++ b/src/group.rs
+@@ -78,20 +78,28 @@ fn aggregate_hotspot() {
+-let old = baseline_group(records);
++let mut hist_lo = [0usize; 256];
++let mut hist_hi = [0usize; 256];
++for &item in src.iter() {
++    hist_lo[(item & 0xff) as usize] += 1;
++    hist_hi[((item >> 8) & 0xff) as usize] += 1;
++}
++let mut sum_lo = 0usize;
++let mut sum_hi = 0usize;
++for b in 0..256 {
++    let c_lo = hist_lo[b];
++    hist_lo[b] = sum_lo;
++    sum_lo += c_lo;
++    let c_hi = hist_hi[b];
++    hist_hi[b] = sum_hi;
++    sum_hi += c_hi;
++}
++for &item in src.iter() {
++    let dst_idx = hist_lo[(item & 0xff) as usize];
++    scratch[dst_idx] = item;
++    hist_lo[(item & 0xff) as usize] = dst_idx + 1;
++}
++for &item in scratch.iter() {
++    let dst_idx = hist_hi[((item >> 8) & 0xff) as usize];
++    out[dst_idx] = item;
++    hist_hi[((item >> 8) & 0xff) as usize] = dst_idx + 1;
++}
+"#;
+
+        let hash_sketch = extract_diff_sketch(hash_table_patch, Some("base-v1"));
+        let radix_sketch = extract_diff_sketch(radix_sort_patch, Some("base-v1"));
+
+        let loc = locus_overlap(&hash_sketch.hunks, &radix_sketch.hunks);
+        let skel = sorted_jaccard(&hash_sketch.winnow_skel, &radix_sketch.winnow_skel);
+        assert_eq!(loc, 1.0, "expected identical hotspot locus overlap");
+        assert!(
+            skel < 0.30,
+            "expected distinct algorithm WinSkel < 0.30, got {skel:.3}"
+        );
+
+        let mut existing = current_test_record("old-oa", "open-addressing-hash");
+        existing.mechanism.signature = Some("open-addressing-hash-table".to_string());
+        existing.mechanism.description =
+            Some("open addressing linear probe hash table".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+        existing.diff_sketch = Some(hash_sketch);
+
+        let mut candidate = intake("two-pass-radix-sort", Origin::New);
+        candidate.mechanism.signature = Some("two-pass-lsb-radix-sort".to_string());
+        candidate.mechanism.description =
+            Some("two pass histogram prefix sum radix sort".to_string());
+        candidate.diff_sketch = Some(radix_sketch);
+
+        let decision = decide_admission(&[existing], &candidate, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Allow, "{decision:?}");
+        assert!(decision.near_matches.is_empty(), "{decision:?}");
+        assert!(decision.reasons.is_empty(), "{decision:?}");
+    }
+
+    #[test]
+    fn exact_patch_sha256_duplicate_rejects_in_same_world() {
+        use crate::diff_sketch::extract_diff_sketch;
+
+        let patch = "+++ b/src/a.rs\n@@ -10,2 +10,3 @@\n+let x = a.wrapping_mul(3) + 1;\n";
+        let sketch = extract_diff_sketch(patch, None);
+
+        let mut existing = current_test_record("prev-patch", "first-attempt");
+        existing.mechanism.signature = Some("first-attempt".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+        existing.diff_sketch = Some(sketch.clone());
+
+        let mut candidate = intake("rebranded-attempt", Origin::New);
+        candidate.mechanism.signature = Some("completely-different-sig".to_string());
+        candidate.diff_sketch = Some(sketch);
+
+        let decision = decide_admission(&[existing], &candidate, &AdmissionPolicy::default());
+        assert_eq!(decision.status, AdmissionStatus::Reject, "{decision:?}");
+        assert!(decision
+            .exact_artifact_matches
+            .contains(&"prev-patch".to_string()));
+        assert!(decision
+            .reasons
+            .iter()
+            .any(|r| r == "exact_patch_duplicate_in_same_world:prev-patch"));
+    }
+
+    #[test]
+    fn unattributed_parameter_sweep_requires_review_and_allows_attributed_refine() {
+        use crate::diff_sketch::extract_diff_sketch;
+
+        let patch_a = "\
++++ b/src/params.rs
+@@ -20,4 +20,4 @@
+-const TILE: usize = 16;
++const TILE: usize = 64;
++const STRIDE: usize = 16;
++const PREFETCH: usize = 8;
+";
+        let patch_b = "\
++++ b/src/params.rs
+@@ -20,4 +20,4 @@
+-const TILE: usize = 16;
++const TILE: usize = 128;
++const STRIDE: usize = 32;
++const PREFETCH: usize = 16;
+";
+        let mut existing = current_test_record("parent-tile", "tile-64");
+        existing.mechanism.signature = Some("tiled-blocking-64".to_string());
+        existing.mechanism.provenance = MechanismProvenance::Explicit;
+        existing.diff_sketch = Some(extract_diff_sketch(patch_a, None));
+
+        // Unattributed New candidate -> Review (Reject under strict_near).
+        let mut unattr = intake("novel-scheduler", Origin::New);
+        unattr.mechanism.signature = Some("novel-scheduler".to_string());
+        unattr.diff_sketch = Some(extract_diff_sketch(patch_b, None));
+
+        let review = decide_admission(
+            std::slice::from_ref(&existing),
+            &unattr,
+            &AdmissionPolicy::default(),
+        );
+        assert_eq!(review.status, AdmissionStatus::Review, "{review:?}");
+        assert!(review
+            .warnings
+            .iter()
+            .any(|w| w == "unattributed_parameter_sweep_requires_refine_parent:parent-tile"));
+        assert!(review
+            .near_matches
+            .iter()
+            .any(|m| m.channel == "diff_param_sweep"));
+
+        let strict = decide_admission(
+            std::slice::from_ref(&existing),
+            &unattr,
+            &AdmissionPolicy {
+                near_threshold: 0.65,
+                strict_near: true,
+            },
+        );
+        assert_eq!(strict.status, AdmissionStatus::Reject, "{strict:?}");
+        assert!(strict
+            .reasons
+            .iter()
+            .any(|r| r == "unattributed_parameter_sweep_requires_refine_parent:parent-tile"));
+
+        // Properly attributed Refine child -> Allow.
+        let mut refine = unattr;
+        refine.origin = Origin::Refine;
+        refine.parent_id = Some("parent-tile".to_string());
+        let allowed = decide_admission(&[existing], &refine, &AdmissionPolicy::default());
+        assert_eq!(allowed.status, AdmissionStatus::Allow, "{allowed:?}");
+    }
+
+    #[test]
+    fn retired_failure_nogood_flags_new_candidate_but_allows_repair() {
+        use crate::diff_sketch::extract_diff_sketch;
+
+        let tails = [
+            "+if acc > 100 { return acc.rotate_left(1); }\n",
+            "+out_vec.push(acc.saturating_sub(4));\n",
+            "+for bit in 0..8 { mask |= acc >> bit; }\n",
+        ];
+        let mut records = Vec::new();
+        for (i, tail) in tails.iter().enumerate() {
+            let mut rec = current_test_record(&format!("fail-{i}"), &format!("probe-{i}"));
+            rec.route_family_id = Some("fam:dead-loop".to_string());
+            rec.rejected = true;
+            rec.evaluations[0].delta = Some(0.02);
+            rec.mechanism.signature = Some(format!("dead-loop-{i}"));
+            rec.mechanism.provenance = MechanismProvenance::Explicit;
+            let patch = format!(
+                "+++ b/src/loop.rs\n@@ -10,4 +10,10 @@\n\
+                 +let mut idx = start_offset & 63;\n\
+                 +while idx < limit {{\n\
+                 +    acc = acc.wrapping_add(buf[idx].wrapping_mul(17));\n\
+                 +    idx += 1;\n\
+                 +}}\n\
+                 {tail}"
+            );
+            rec.diff_sketch = Some(extract_diff_sketch(&patch, None));
+            records.push(rec);
+        }
+
+        // New candidate re-using the saturated loop core in a different file/lines
+        // surrounded by extra code so overall Jaccard < 0.60, testing the nogood gate directly.
+        let cand_patch = "\
++++ b/src/other_file.rs
+@@ -200,2 +200,22 @@
++let mut ptr = init_pos & 63;
++while ptr < end_pos {
++    sum = sum.wrapping_add(data[ptr].wrapping_mul(17));
++    ptr += 1;
++}
++let extra_a = sum.rotate_left(3);
++let extra_b = extra_a.saturating_add(99);
++let extra_c = extra_b ^ extra_a.trailing_zeros() as u64;
++let extra_d = extra_c.wrapping_sub(extra_b);
++let extra_e = extra_d.wrapping_mul(5);
++let extra_f = extra_e ^ 0xdeadbeef;
++if extra_f & 1 == 0 {
++    return extra_f.leading_zeros() as u64;
++}
+";
+        let mut cand = intake("fresh-attempt", Origin::New);
+        cand.mechanism.signature = Some("fresh-attempt".to_string());
+        cand.diff_sketch = Some(extract_diff_sketch(cand_patch, None));
+
+        let review = decide_admission(&records, &cand, &AdmissionPolicy::default());
+        assert_eq!(review.status, AdmissionStatus::Review, "{review:?}");
+        assert!(review
+            .warnings
+            .iter()
+            .any(|w| w == "matches_retired_failure_nogood:noise_floor_saturated"));
+
+        let strict = decide_admission(
+            &records,
+            &cand,
+            &AdmissionPolicy {
+                near_threshold: 0.65,
+                strict_near: true,
+            },
+        );
+        assert_eq!(strict.status, AdmissionStatus::Reject, "{strict:?}");
+        assert!(strict
+            .reasons
+            .iter()
+            .any(|r| r == "matches_retired_failure_nogood:noise_floor_saturated"));
+
+        // Explicit Origin::Repair is allowed to attempt a targeted repair without nogood block.
+        let mut repair = cand;
+        repair.origin = Origin::Repair;
+        repair.parent_id = Some("fail-0".to_string());
+        let repaired = decide_admission(&records, &repair, &AdmissionPolicy::default());
+        assert!(
+            !repaired
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("matches_retired_failure_nogood:")),
+            "{repaired:?}"
+        );
     }
 }
