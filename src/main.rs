@@ -1,0 +1,956 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{stdout, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+
+use dream_rsi_lite::audit::audit;
+use dream_rsi_lite::backtest::{run_backtest, BacktestConfig, BacktestReport};
+use dream_rsi_lite::brief::{build_brief, render_markdown};
+use dream_rsi_lite::chain::{append_to_chain, stamp_chain, verify_chain, ChainStatus};
+use dream_rsi_lite::cost::CostConfig;
+use dream_rsi_lite::dedup::analyze_dedup;
+use dream_rsi_lite::drift::{analyze_drift, DriftReport};
+use dream_rsi_lite::intake::{
+    decide_admission, AdmissionDecision, AdmissionPolicy, AdmissionStatus, CandidateIntake,
+};
+use dream_rsi_lite::load_ledger;
+use dream_rsi_lite::model::validate_parent_links;
+use dream_rsi_lite::replay::{replay_all, PolicyReport, ReplayConfig};
+use dream_rsi_lite::stats::{calibrate_noise, NoiseModel};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "dream-rsi",
+    version,
+    about = "Audit, deduplicate, calibrate, and replay single-task exploration histories"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Convert legacy v1 JSONL into canonical v2 JSONL.
+    Import {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Append one fully evaluated canonical record with a hash-chain position.
+    Append {
+        input: PathBuf,
+        record: PathBuf,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        recorded_at: Option<String>,
+    },
+    /// Report missing values, gaps, lineage, and label coverage.
+    Audit {
+        input: PathBuf,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check canonical invariants and parent links.
+    Validate { input: PathBuf },
+    /// Group exact and high-similarity mechanism signatures.
+    Dedup {
+        input: PathBuf,
+        #[arg(long, default_value_t = 0.7)]
+        threshold: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a bounded state packet for an exploration agent.
+    Brief {
+        input: PathBuf,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        max_families: usize,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 12_000)]
+        max_bytes: usize,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one candidate with its parent, evaluations, and direct children.
+    Show {
+        input: PathBuf,
+        #[arg(long)]
+        candidate_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enforce the pre-execution schema, lineage, and duplicate gate.
+    Admit {
+        input: PathBuf,
+        candidate: PathBuf,
+        #[arg(long, default_value_t = 0.85)]
+        near_threshold: f64,
+        #[arg(long)]
+        strict_near: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Calibrate repeat-measurement noise from one candidate's deltas.
+    Calibrate {
+        input: PathBuf,
+        #[arg(long)]
+        candidate_id: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Replay fixed and adaptive prefix-only policies.
+    Replay {
+        input: PathBuf,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        #[arg(long, default_value_t = 0.05)]
+        parallelism_penalty: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
+        #[arg(long)]
+        cost_config: Option<PathBuf>,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run chronological holdout selection and permutation negative controls.
+    Backtest {
+        input: PathBuf,
+        #[arg(long, default_value_t = 0.7)]
+        train_fraction: f64,
+        #[arg(long, default_value_t = 100)]
+        permutations: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 3.0)]
+        min_gain: f64,
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        #[arg(long, default_value_t = 0.05)]
+        parallelism_penalty: f64,
+        #[arg(long, default_value_t = 2)]
+        max_confirmations: usize,
+        #[arg(long)]
+        cost_config: Option<PathBuf>,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect repeated-measurement drift and recommend a new world version.
+    Drift {
+        input: PathBuf,
+        #[arg(long)]
+        noise_model: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() {
+    if let Err(error) = run(Cli::parse()) {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+/// Dispatch one CLI command and propagate errors to the process exit code.
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Import { input, output } => import_ledger(&input, &output),
+        Command::Append {
+            input,
+            record,
+            actor,
+            recorded_at,
+        } => append_record(&input, &record, actor.as_deref(), recorded_at.as_deref()),
+        Command::Audit {
+            input,
+            min_gain,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let report = audit(&records, min_gain);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_audit(&report);
+            }
+            Ok(())
+        }
+        Command::Validate { input } => {
+            let records = load_ledger(&input)?;
+            validate_parent_links(&records)?;
+            let chain = verify_chain(&records);
+            if chain.status == ChainStatus::Invalid {
+                bail!("hash chain is invalid: {}", chain.errors.join("; "));
+            }
+            println!(
+                "valid: {} records, chain={:?}, tip={}",
+                records.len(),
+                chain.status,
+                chain.tip.as_deref().unwrap_or("-")
+            );
+            Ok(())
+        }
+        Command::Dedup {
+            input,
+            threshold,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let report = analyze_dedup(&records, threshold);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_dedup(&report);
+            }
+            Ok(())
+        }
+        Command::Brief {
+            input,
+            task,
+            max_families,
+            min_gain,
+            max_bytes,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
+            let brief = build_brief(
+                &records,
+                task.as_deref(),
+                max_families,
+                min_gain,
+                noise.as_ref(),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&brief)?);
+            } else {
+                if max_bytes > 0 {
+                    println!(
+                        "{}",
+                        bound_markdown(&render_markdown(&brief), max_bytes.saturating_sub(1))
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Show {
+            input,
+            candidate_id,
+            json,
+        } => {
+            let records = load_ledger(&input)?;
+            let candidate = records
+                .iter()
+                .find(|record| record.candidate_id == candidate_id)
+                .with_context(|| format!("candidate `{candidate_id}` not found"))?;
+            let parent = candidate.parent_id.as_deref().and_then(|parent_id| {
+                records
+                    .iter()
+                    .find(|record| record.candidate_id == parent_id)
+            });
+            let children: Vec<_> = records
+                .iter()
+                .filter(|record| record.parent_id.as_deref() == Some(candidate_id.as_str()))
+                .collect();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "candidate": candidate,
+                        "parent": parent,
+                        "children": children,
+                    }))?
+                );
+            } else {
+                print_candidate(candidate, parent, &children);
+            }
+            Ok(())
+        }
+        Command::Admit {
+            input,
+            candidate,
+            near_threshold,
+            strict_near,
+            json,
+            output,
+        } => {
+            let records = load_and_require_parent_links(&input, true)?;
+            let file = File::open(&candidate)
+                .with_context(|| format!("open candidate {}", candidate.display()))?;
+            let intake: CandidateIntake = serde_json::from_reader(file)
+                .with_context(|| format!("parse candidate {}", candidate.display()))?;
+            let decision = decide_admission(
+                &records,
+                &intake,
+                &AdmissionPolicy {
+                    near_threshold,
+                    strict_near,
+                },
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&decision)?);
+            } else {
+                print_admission(&decision);
+            }
+            if let Some(path) = output {
+                fs::write(
+                    &path,
+                    format!("{}\n", serde_json::to_string_pretty(&decision)?),
+                )
+                .with_context(|| format!("write admission decision {}", path.display()))?;
+            }
+            stdout().flush()?;
+            match decision.status {
+                AdmissionStatus::Allow => Ok(()),
+                AdmissionStatus::Review => std::process::exit(3),
+                AdmissionStatus::Reject => std::process::exit(2),
+            }
+        }
+        Command::Calibrate {
+            input,
+            candidate_id,
+            output,
+        } => calibrate_command(&input, candidate_id.as_deref(), output.as_deref()),
+        Command::Replay {
+            input,
+            min_gain,
+            workers,
+            parallelism_penalty,
+            max_confirmations,
+            cost_config,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, true)?;
+            let config = build_replay_config(
+                min_gain,
+                workers,
+                parallelism_penalty,
+                max_confirmations,
+                cost_config.as_deref(),
+                noise_model.as_deref(),
+            )?;
+            validate_cost_completeness(&records, config.cost_config.as_ref())?;
+            let report = replay_all(&records, &config);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_replay(&report);
+            }
+            Ok(())
+        }
+        Command::Backtest {
+            input,
+            train_fraction,
+            permutations,
+            seed,
+            min_gain,
+            workers,
+            parallelism_penalty,
+            max_confirmations,
+            cost_config,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, true)?;
+            let replay = build_replay_config(
+                min_gain,
+                workers,
+                parallelism_penalty,
+                max_confirmations,
+                cost_config.as_deref(),
+                noise_model.as_deref(),
+            )?;
+            validate_cost_completeness(&records, replay.cost_config.as_ref())?;
+            let report = run_backtest(
+                &records,
+                &replay,
+                &BacktestConfig {
+                    train_fraction,
+                    permutations,
+                    seed,
+                },
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_backtest(&report);
+            }
+            Ok(())
+        }
+        Command::Drift {
+            input,
+            noise_model,
+            json,
+        } => {
+            let records = load_and_require_parent_links(&input, false)?;
+            let noise = noise_model.as_deref().map(load_noise_model).transpose()?;
+            let report = analyze_drift(&records, noise.as_ref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_drift(&report);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Load records and optionally enforce parent-link invariants.
+fn load_and_require_parent_links(
+    path: &Path,
+    strict_parents: bool,
+) -> Result<Vec<dream_rsi_lite::model::LedgerRecord>> {
+    let records = load_ledger(path)?;
+    let parent_result = validate_parent_links(&records);
+    if strict_parents {
+        parent_result?;
+    }
+    Ok(records)
+}
+
+/// Convert auto-detected legacy/canonical input into canonical JSONL.
+fn import_ledger(input: &Path, output: &Path) -> Result<()> {
+    let records = stamp_chain(&load_ledger(input)?)?;
+    validate_parent_links(&records)?;
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create output directory {}", parent.display()))?;
+    }
+    let file = File::create(output).with_context(|| format!("create {}", output.display()))?;
+    let mut writer = BufWriter::new(file);
+    for record in &records {
+        serde_json::to_writer(&mut writer, record)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    println!("imported {} records -> {}", records.len(), output.display());
+    Ok(())
+}
+
+/// Append one evaluated canonical record without rewriting the existing log.
+fn append_record(
+    ledger: &Path,
+    record_path: &Path,
+    actor: Option<&str>,
+    recorded_at: Option<&str>,
+) -> Result<()> {
+    if !ledger.exists() {
+        File::create(ledger).with_context(|| format!("create ledger {}", ledger.display()))?;
+    }
+    let mut records = load_ledger(ledger)?;
+    let chain = verify_chain(&records);
+    if records.is_empty() && chain.status == ChainStatus::Unhashed {
+        // An empty file is a valid genesis state.
+    } else if chain.status != ChainStatus::Valid {
+        bail!("append requires a valid hash-chained ledger; run import first");
+    }
+    let file = File::open(record_path)
+        .with_context(|| format!("open record {}", record_path.display()))?;
+    let mut record: dream_rsi_lite::model::LedgerRecord = serde_json::from_reader(file)
+        .with_context(|| format!("parse record {}", record_path.display()))?;
+    if record.actor.is_none() {
+        record.actor = actor.map(ToOwned::to_owned);
+    }
+    if record.recorded_at.is_none() {
+        record.recorded_at = recorded_at.map(ToOwned::to_owned);
+    }
+    record.validate()?;
+    if records
+        .iter()
+        .any(|existing| existing.candidate_id == record.candidate_id)
+    {
+        bail!("candidate `{}` already exists", record.candidate_id);
+    }
+    append_to_chain(&mut record, &records)?;
+    records.push(record.clone());
+    validate_parent_links(&records)?;
+
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(ledger)
+        .with_context(|| format!("open ledger for append {}", ledger.display()))?;
+    serde_json::to_writer(&mut file, &record)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    println!(
+        "appended {} at seq {} -> {}",
+        record.candidate_id,
+        record.seq.unwrap_or_default(),
+        ledger.display()
+    );
+    Ok(())
+}
+
+/// Parse a reusable noise model artifact.
+fn load_noise_model(path: &Path) -> Result<NoiseModel> {
+    let file = File::open(path).with_context(|| format!("open noise model {}", path.display()))?;
+    serde_json::from_reader(file).with_context(|| format!("parse noise model {}", path.display()))
+}
+
+/// Parse and validate a replay cost weighting configuration.
+fn load_cost_config(path: &Path) -> Result<CostConfig> {
+    let file = File::open(path).with_context(|| format!("open cost config {}", path.display()))?;
+    let config: CostConfig = serde_json::from_reader(file)
+        .with_context(|| format!("parse cost config {}", path.display()))?;
+    config
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("validate cost config {}", path.display()))?;
+    Ok(config)
+}
+
+/// Build the shared replay configuration used by replay and backtest.
+fn build_replay_config(
+    min_gain: f64,
+    workers: usize,
+    parallelism_penalty: f64,
+    max_confirmations: usize,
+    cost_config: Option<&Path>,
+    noise_model: Option<&Path>,
+) -> Result<ReplayConfig> {
+    let noise = noise_model.map(load_noise_model).transpose()?;
+    let cost_config = cost_config.map(load_cost_config).transpose()?;
+    Ok(ReplayConfig {
+        min_gain,
+        workers: workers.max(1),
+        parallelism_penalty,
+        max_confirmations_per_candidate: max_confirmations,
+        cost_config,
+        noise,
+        ..ReplayConfig::default()
+    })
+}
+
+/// Enforce complete cost vectors when the selected price table requires them.
+fn validate_cost_completeness(
+    records: &[dream_rsi_lite::model::LedgerRecord],
+    cost: Option<&CostConfig>,
+) -> Result<()> {
+    let Some(cost) = cost else {
+        return Ok(());
+    };
+    if !cost.require_complete_usage {
+        return Ok(());
+    }
+    let mut examples = Vec::new();
+    for evaluation in records.iter().flat_map(|record| record.evaluations.iter()) {
+        let missing = cost.missing_weighted_components(evaluation);
+        if !missing.is_empty() && examples.len() < 5 {
+            examples.push(format!("{}:{}", evaluation.id, missing.join("+")));
+        }
+    }
+    if !examples.is_empty() {
+        bail!(
+            "cost config requires complete usage; missing components: {}",
+            examples.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Calibrate and optionally persist noise from a repeated candidate.
+fn calibrate_command(
+    input: &Path,
+    candidate_id: Option<&str>,
+    output: Option<&Path>,
+) -> Result<()> {
+    let records = load_ledger(input)?;
+    let selected = match candidate_id {
+        Some(id) => records
+            .iter()
+            .find(|record| record.candidate_id == id)
+            .with_context(|| format!("candidate `{id}` not found"))?,
+        None => records
+            .iter()
+            .max_by_key(|record| record.deltas().len())
+            .context("ledger is empty")?,
+    };
+    let samples = selected.deltas();
+    if samples.len() < 2 {
+        bail!(
+            "candidate `{}` has {} numeric deltas; at least two are required",
+            selected.candidate_id,
+            samples.len()
+        );
+    }
+    let mut model = calibrate_noise(&samples)?;
+    model.source_task_id = Some(selected.task_id.clone());
+    model.source_world_id = Some(selected.world_id.clone());
+    model.source_candidate_id = Some(selected.candidate_id.clone());
+    let payload = serde_json::to_string_pretty(&model)?;
+    if let Some(path) = output {
+        fs::write(path, format!("{payload}\n"))
+            .with_context(|| format!("write noise model {}", path.display()))?;
+        println!(
+            "calibrated {} samples from `{}` -> {}",
+            samples.len(),
+            selected.candidate_id,
+            path.display()
+        );
+    } else {
+        println!("{payload}");
+    }
+    Ok(())
+}
+
+/// Print a human-readable audit summary.
+fn print_audit(report: &dream_rsi_lite::audit::AuditReport) {
+    println!(
+        "hash chain:                {:?} (errors={}, tip={})",
+        report.chain_status,
+        report.chain_errors,
+        report.chain_tip.as_deref().unwrap_or("-")
+    );
+    println!("candidates:                {}", report.candidates);
+    println!(
+        "tasks / worlds:            {} / {}",
+        report.tasks, report.worlds
+    );
+    println!(
+        "recorded / expected rounds: {} / {} ({} missing)",
+        report.recorded_rounds, report.expected_rounds, report.missing_rounds
+    );
+    println!(
+        "known / missing candidates: {} / {}",
+        report.known_delta_candidates, report.missing_delta_candidates
+    );
+    println!("submitted candidates:      {}", report.submitted_candidates);
+    println!(
+        "candidate replicates:      {}",
+        report.candidates_with_replicates
+    );
+    println!("linked parents:            {}", report.parent_linked);
+    println!("explicit mechanisms:       {}", report.explicit_mechanisms);
+    println!(
+        "duplicate names / sigs:    {} / {}",
+        report.duplicate_names, report.exact_signature_duplicates
+    );
+    if !report.warnings.is_empty() {
+        println!("warnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+/// Print bounded exact and near-duplicate review results.
+fn print_dedup(report: &dream_rsi_lite::dedup::DedupReport) {
+    println!("exact signature groups: {}", report.exact_groups.len());
+    for group in report.exact_groups.iter().take(20) {
+        println!(
+            "  [{}] {} -> {} members",
+            group.task_id,
+            group.signature,
+            group.members.len()
+        );
+    }
+    println!("near-duplicate review pairs: {}", report.near_pairs.len());
+    for pair in report.near_pairs.iter().take(20) {
+        println!(
+            "  {:.3} [{}] {} <-> {}",
+            pair.similarity, pair.task_id, pair.left.name, pair.right.name
+        );
+    }
+}
+
+/// Print the policy comparison table and safety warnings.
+fn print_replay(report: &dream_rsi_lite::replay::ReplayReport) {
+    println!(
+        "{:<20} {:>8} {:>8} {:>10} {:>10} {:>7} {:>12} {:>10}",
+        "policy", "score", "worlds", "probes", "cost", "guard", "miss-submit", "miss-high"
+    );
+    for policy in &report.policies {
+        print_policy_row(policy);
+    }
+    if !report.warnings.is_empty() {
+        println!("\nwarnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+/// Print chronological selection evidence and permutation-negative-control results.
+fn print_backtest(report: &BacktestReport) {
+    println!("analysis_id: {}", report.analysis_id);
+    println!("ledger_digest: {}", report.ledger_digest);
+    println!(
+        "worlds: train={} test={}",
+        report.train_worlds, report.test_worlds
+    );
+    if let Some(split) = &report.time_split {
+        println!(
+            "selected_on_train: {}",
+            split.policy_selected_on_train.name()
+        );
+        if let Some(delta) = split.test_delta_vs_fixed {
+            println!("test_delta_vs_fixed: {delta:.4}");
+        }
+        println!(
+            "submission_guard_on_test: {}",
+            split
+                .submission_guard_on_test
+                .map(|value| if value { "pass" } else { "fail" })
+                .unwrap_or("n/a")
+        );
+    }
+    if !report.permutations.is_empty() {
+        println!(
+            "{:<20} {:>12} {:>12} {:>10} {:>10} {:>10} {:>8}",
+            "policy", "real_adv", "null_mean", "null_p95", "p_raw", "p_holm", "valid"
+        );
+        for row in &report.permutations {
+            println!(
+                "{:<20} {:>12} {:>12} {:>10} {:>10} {:>10} {:>8}",
+                row.policy.name(),
+                format_optional(row.real_advantage_vs_fixed, 4),
+                format_optional(row.null_mean, 4),
+                format_optional(row.null_p95, 4),
+                format_optional(row.p_value, 4),
+                format_optional(row.p_value_holm, 4),
+                row.valid_permutations
+            );
+        }
+    }
+    if !report.warnings.is_empty() {
+        println!("warnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+/// Print drift groups and whether a new world version is recommended.
+fn print_drift(report: &DriftReport) {
+    println!(
+        "{:<18} {:<44} {:>5} {:>5} {:>12} {:>12} {:>16}",
+        "task", "group", "n", "times", "early", "late", "status"
+    );
+    for group in &report.groups {
+        println!(
+            "{:<18} {:<44} {:>5} {:>5} {:>12} {:>12} {:>16}",
+            group.task_id,
+            group.group_id,
+            group.observations,
+            group.temporal_positions,
+            format_optional(group.early_mean, 3),
+            format_optional(group.late_mean, 3),
+            format!("{:?}", group.status)
+        );
+        if group.suggest_new_world {
+            println!("  -> drift detected; create a new world_id/world_version before pooling");
+        }
+    }
+    if !report.warnings.is_empty() {
+        println!("warnings:");
+        for warning in &report.warnings {
+            println!("- {warning}");
+        }
+    }
+}
+
+fn format_optional(value: Option<f64>, precision: usize) -> String {
+    value
+        .map(|value| format!("{value:.precision$}"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+/// Print one policy row plus its strict miss details.
+fn print_policy_row(policy: &PolicyReport) {
+    let score = policy
+        .score
+        .map(|value| format!("{value:.4}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let guard = match policy.eligible_by_submission {
+        Some(true) => "pass",
+        Some(false) => "fail",
+        None => "n/a",
+    };
+    println!(
+        "{:<20} {:>8} {:>8} {:>10} {:>10.1} {:>7} {:>12} {:>10}",
+        policy.policy.name(),
+        score,
+        policy.scored_worlds,
+        policy.probes,
+        policy.cost_units,
+        guard,
+        policy.missed_submitted.len(),
+        policy.missed_high_gain.len()
+    );
+    if !policy.missed_submitted.is_empty() {
+        println!(
+            "  submitted misses: {}",
+            format_missed(&policy.missed_submitted)
+        );
+    }
+    if !policy.missed_high_gain.is_empty() {
+        println!(
+            "  high-gain misses: {}",
+            format_missed(&policy.missed_high_gain)
+        );
+    }
+}
+
+/// Format missed candidates with round and task context.
+fn format_missed(misses: &[dream_rsi_lite::replay::MissedCandidate]) -> String {
+    misses
+        .iter()
+        .map(|missed| format!("{}@r{}[{}]", missed.name, missed.round, missed.task_id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Print one candidate's decisive evidence without dumping the whole ledger.
+fn print_candidate(
+    candidate: &dream_rsi_lite::model::LedgerRecord,
+    parent: Option<&dream_rsi_lite::model::LedgerRecord>,
+    children: &[&dream_rsi_lite::model::LedgerRecord],
+) {
+    println!("candidate: {} ({})", candidate.name, candidate.candidate_id);
+    println!(
+        "task / world / round: {} / {} / {}",
+        candidate.task_id, candidate.world_id, candidate.round
+    );
+    println!(
+        "family / origin: {} / {}",
+        candidate.resolved_family(),
+        serde_json::to_string(&candidate.origin).unwrap_or_else(|_| "unknown".to_string())
+    );
+    println!(
+        "parent: {}",
+        parent
+            .map(|record| format!("{} ({})", record.name, record.candidate_id))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    println!(
+        "outcome: submitted={} rejected={} fail_class={}",
+        candidate.submitted, candidate.rejected, candidate.fail_class
+    );
+    println!(
+        "mechanism: {} [{}]",
+        candidate.mechanism.signature.as_deref().unwrap_or("-"),
+        serde_json::to_string(&candidate.mechanism.provenance)
+            .unwrap_or_else(|_| "unknown".to_string())
+    );
+    println!("evaluations:");
+    for evaluation in &candidate.evaluations {
+        println!(
+            "  {} round={} delta={} value={} baseline={} cost={} seed={}",
+            evaluation.id,
+            evaluation
+                .round
+                .map(|round| round.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            evaluation
+                .resolved_delta()
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "NA".to_string()),
+            evaluation
+                .value
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "NA".to_string()),
+            evaluation
+                .baseline_value
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "NA".to_string()),
+            evaluation.cost_units,
+            evaluation.seed.as_deref().unwrap_or("-")
+        );
+    }
+    if !children.is_empty() {
+        println!("children:");
+        for child in children {
+            println!(
+                "  {} ({}) round={} origin={}",
+                child.name,
+                child.candidate_id,
+                child.round,
+                serde_json::to_string(&child.origin).unwrap_or_else(|_| "unknown".to_string())
+            );
+        }
+    }
+}
+
+/// Print the intake decision and the exact evidence behind a non-allow result.
+fn print_admission(decision: &AdmissionDecision) {
+    println!("status: {:?}", decision.status);
+    println!("gate_version: {}", decision.gate_version);
+    println!(
+        "policy: near_threshold={:.3} strict_near={}",
+        decision.policy.near_threshold, decision.policy.strict_near
+    );
+    println!("candidate: {}", decision.candidate_id);
+    println!(
+        "signature: {}",
+        decision.normalized_signature.as_deref().unwrap_or("-")
+    );
+    if !decision.exact_artifact_matches.is_empty() {
+        println!(
+            "exact artifact matches: {}",
+            decision.exact_artifact_matches.join(", ")
+        );
+    }
+    if !decision.exact_signature_matches.is_empty() {
+        println!(
+            "exact signature matches: {}",
+            decision.exact_signature_matches.join(", ")
+        );
+    }
+    if !decision.near_matches.is_empty() {
+        println!("near matches:");
+        for near in &decision.near_matches {
+            println!(
+                "  {:.3} {} ({}){}",
+                near.similarity,
+                near.name,
+                near.candidate_id,
+                if near.same_world { " [same world]" } else { "" }
+            );
+        }
+    }
+    for reason in &decision.reasons {
+        println!("reason: {reason}");
+    }
+    for warning in &decision.warnings {
+        println!("warning: {warning}");
+    }
+}
+
+/// Enforce a UTF-8-safe hard byte limit on the active agent context packet.
+fn bound_markdown(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let marker = "\n\n[truncated by max_bytes]\n";
+    if max_bytes <= marker.len() {
+        return marker.chars().take(max_bytes).collect();
+    }
+    let budget = max_bytes - marker.len();
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &text[..end], marker)
+}
