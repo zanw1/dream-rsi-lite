@@ -319,23 +319,10 @@ mod tests {
             .enumerate()
             .map(|(index, delta)| EvaluationRecord {
                 id: format!("{id}:e{index}"),
-                metric_name: "gain_pct".to_string(),
                 seed: Some(format!("s{index}")),
                 round: Some(1),
-                day_index: None,
-                value: None,
-                baseline_value: None,
                 delta: *delta,
-                cost_units: 1.0,
-                input_tokens: None,
-                cache_read_input_tokens: None,
-                output_tokens: None,
-                reasoning_output_tokens: None,
-                eval_calls_attempted: None,
-                eval_calls_billed: None,
-                failed_calls: None,
-                wall_seconds: None,
-                gpu_seconds: None,
+                ..EvaluationRecord::default()
             })
             .collect();
         record

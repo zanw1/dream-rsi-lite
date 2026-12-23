@@ -24,6 +24,9 @@ Decision: adopt history-as-replay-simulator, `plan_grid`-style next-round planni
 - SimHash estimates cosine similarity for selected features; its usual web-scale parameters are empirical ([Charikar 2002](https://www.cs.princeton.edu/courses/archive/spr04/cos598B/bib/CharikarEstim.pdf), [Manku et al. 2007](https://www2007.org/papers/paper215.pdf)).
 - Token clone detection cannot establish general functional equivalence ([SourcererCC](https://doi.org/10.1145/2884781.2884807)).
 - Embedding duplicate removal is validated at corpus level, not as a per-pair mechanism verifier ([SemDeDup](https://arxiv.org/abs/2303.09540)).
+- Parameterized matching via `p-strings` isolates structural token skeletons from identifier renames (Baker 1996, *Parameterized Pattern Matching: Algorithms and Applications*, JCSS 52(1):28–42).
+- Robust Winnowing provides local substring fingerprinting with guaranteed match detection and bounded density for code-clone sketches (Schleimer, Wilkerson, & Aiken, SIGMOD 2003, *Winnowing: Local Algorithms for Document Fingerprinting*).
+- Formal 3-way merge semantics (`diff3`) characterize conflict-free structural crossover over a shared base artifact (Khanna, Kunal, & Pierce, FSTTCS 2007, *A Formal Investigation of Diff3*).
 - Content hashes provide deterministic identity only ([BLAKE3](https://github.com/BLAKE3-team/BLAKE3)).
 
 Decision: only same-world artifact identity or an explicit mechanism signature can auto-reject. Lexical tokens combine alphanumeric words with adjacent CJK bigrams to recall unspaced Chinese near-duplicates for `review`; `--strict-near` remains opt-in.
@@ -31,7 +34,8 @@ Decision: only same-world artifact identity or an explicit mechanism signature c
 ## Statistical Evidence
 
 - Seed and run variance must be measured ([Bouthillier et al.](https://arxiv.org/abs/2103.03098)).
-- Optional stopping needs confidence sequences or an alpha-spending correction ([Howard et al.](https://arxiv.org/abs/2103.08689), [Johari et al.](https://arxiv.org/abs/1512.04922)).
+- Optional stopping needs confidence sequences or an alpha-spending correction ([Howard et al. 2021](https://arxiv.org/abs/1810.08240), [Johari et al.](https://arxiv.org/abs/1512.04922)).
+- Variance-adaptive anytime-valid sequential t-tests (`VA-t-SPRT`) generalize optional stopping to unknown-variance Gaussian/paired differences via scale-invariant e-processes ([Pérez-Ortiz et al.](https://arxiv.org/abs/2208.07610), [Wang & Ramdas](https://arxiv.org/abs/2310.03722)).
 - Permutation tests require exchangeable blocks ([Ojala & Garriga](https://jmlr.org/papers/v11/ojala10a.html)).
 - Chronological validation must keep test observations after training ([TimeSeriesSplit](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html)).
 - Switchback/A-B evidence is needed for causal online claims; historical replay is diagnostic ([Bojinov et al.](https://arxiv.org/abs/2009.00163)).
@@ -40,7 +44,7 @@ Decision: confirmation uses exact two-sided Student-t quantiles (closed-form for
 
 ## Drift and Cost
 
-- ADWIN and CUSUM motivate time-window change detection ([ADWIN](https://epubs.siam.org/doi/10.1137/1.9781611972771.42), [CUSUM](https://doi.org/10.1093/biomet/41.1-2.100)).
+- ADWIN, Tabular CUSUM, and exact-variance EWMA motivate sequential change-point detection under drift ([ADWIN](https://epubs.siam.org/doi/10.1137/1.9781611972771.42), [CUSUM](https://doi.org/10.1093/biomet/41.1-2.100), [Lucas & Saccucci 1990](https://doi.org/10.1080/00401706.1990.10484583)).
 - Token metrics are cost proxies with distinct input/cache/output/reasoning semantics ([OpenTelemetry GenAI](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-token-metrics.md)).
 
 Decision: repeated measurements of frozen artifacts/mechanisms are compared across time; detected shifts recommend a new world. Cost preserves raw usage plus explicit weights, price-table identity, unit scale, and a complete-usage gate.
@@ -52,6 +56,7 @@ Decision: repeated measurements of frozen artifacts/mechanisms are compared acro
 - Event sourcing and content-addressed objects support audit and deterministic references ([AWS](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/event-sourcing.html), [Git objects](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects)).
 - Bounded context plus external retrieval is supported by agent-memory research ([MemGPT](https://arxiv.org/abs/2310.08560), [Generative Agents](https://arxiv.org/abs/2304.03442), [Anthropic context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)).
 - Provenance relationships are modeled by [W3C PROV-O](https://www.w3.org/TR/prov-o/).
+- Quality-diversity archives and adaptive search balance breadth vs. depth across niches: CVT-MAP-Elites (Vassiliades, Chatzilygeroudis, & Mouret, IEEE TEVC 2018), ShinkaEvolve ([Lange et al. 2025](https://arxiv.org/abs/2509.19349)), and Adaptive Branching MCTS / AB-MCTS ([Inoue et al. 2025](https://arxiv.org/abs/2503.04412)).
 
 Decision: the JSONL ledger is hash-chained and supports durable append; `brief` is a deterministic, digest-bound four-section factual projection with a hard byte cap; `show` is the on-demand evidence view.
 

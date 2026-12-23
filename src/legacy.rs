@@ -104,23 +104,9 @@ pub fn convert_legacy_line(value: &Value, row_index: u32, line_no: usize) -> Res
     };
     let evaluation = EvaluationRecord {
         id: format!("{candidate_id}:eval-0"),
-        metric_name: "gain_pct".to_string(),
-        seed: None,
         round: Some(round),
-        day_index: None,
-        value: None,
-        baseline_value: None,
         delta,
-        cost_units: 1.0,
-        input_tokens: None,
-        cache_read_input_tokens: None,
-        output_tokens: None,
-        reasoning_output_tokens: None,
-        eval_calls_attempted: None,
-        eval_calls_billed: None,
-        failed_calls: None,
-        wall_seconds: None,
-        gpu_seconds: None,
+        ..EvaluationRecord::default()
     };
 
     Ok(LedgerRecord {
@@ -148,6 +134,12 @@ pub fn convert_legacy_line(value: &Value, row_index: u32, line_no: usize) -> Res
         actor: None,
         recorded_at: None,
         migration_notes: notes,
+        inspiration_ids: Vec::new(),
+        diff_lines: None,
+        diff_sketch: None,
+        failure_genealogy: None,
+        selection_propensity: None,
+        niche_id: None,
     })
 }
 

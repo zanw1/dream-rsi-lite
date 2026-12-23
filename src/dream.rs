@@ -565,23 +565,11 @@ mod tests {
         record.submitted = submitted;
         record.evaluations = vec![EvaluationRecord {
             id: format!("{id}:e0"),
-            metric_name: "gain_pct".to_string(),
             seed: Some("s0".to_string()),
             round: Some(round),
             day_index: Some(day),
-            value: None,
-            baseline_value: None,
             delta: Some(delta),
-            cost_units: 1.0,
-            input_tokens: None,
-            cache_read_input_tokens: None,
-            output_tokens: None,
-            reasoning_output_tokens: None,
-            eval_calls_attempted: None,
-            eval_calls_billed: None,
-            failed_calls: None,
-            wall_seconds: None,
-            gpu_seconds: None,
+            ..EvaluationRecord::default()
         }];
         record
     }

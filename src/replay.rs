@@ -1222,23 +1222,9 @@ mod tests {
         record.route_family_id = Some(family.to_string());
         record.evaluations = vec![EvaluationRecord {
             id: format!("{id}:eval-0"),
-            metric_name: "gain_pct".to_string(),
-            seed: None,
             round: Some(round),
-            day_index: None,
-            value: None,
-            baseline_value: None,
             delta,
-            cost_units: 1.0,
-            input_tokens: None,
-            cache_read_input_tokens: None,
-            output_tokens: None,
-            reasoning_output_tokens: None,
-            eval_calls_attempted: None,
-            eval_calls_billed: None,
-            failed_calls: None,
-            wall_seconds: None,
-            gpu_seconds: None,
+            ..EvaluationRecord::default()
         }];
         record
     }
@@ -1312,23 +1298,9 @@ mod tests {
             .enumerate()
             .map(|(index, delta)| EvaluationRecord {
                 id: format!("noisy:eval-{index}"),
-                metric_name: "gain_pct".to_string(),
-                seed: None,
                 round: Some(index as u32 + 1),
-                day_index: None,
-                value: None,
-                baseline_value: None,
                 delta: Some(delta),
-                cost_units: 1.0,
-                input_tokens: None,
-                cache_read_input_tokens: None,
-                output_tokens: None,
-                reasoning_output_tokens: None,
-                eval_calls_attempted: None,
-                eval_calls_billed: None,
-                failed_calls: None,
-                wall_seconds: None,
-                gpu_seconds: None,
+                ..EvaluationRecord::default()
             })
             .collect();
         let other = node("other", 2, 0, Some(0.0), false, "f2");
@@ -1423,23 +1395,9 @@ mod tests {
             .enumerate()
             .map(|(index, delta)| EvaluationRecord {
                 id: format!("noisy:eval-{index}"),
-                metric_name: "gain_pct".to_string(),
-                seed: None,
                 round: Some(index as u32 + 1),
-                day_index: None,
-                value: None,
-                baseline_value: None,
                 delta: Some(delta),
-                cost_units: 1.0,
-                input_tokens: None,
-                cache_read_input_tokens: None,
-                output_tokens: None,
-                reasoning_output_tokens: None,
-                eval_calls_attempted: None,
-                eval_calls_billed: None,
-                failed_calls: None,
-                wall_seconds: None,
-                gpu_seconds: None,
+                ..EvaluationRecord::default()
             })
             .collect();
         let bad_1 = node("bad-1", 1, 1, Some(-1.0), false, "f-bad");

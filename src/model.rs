@@ -14,6 +14,8 @@ pub enum ModelError {
     EmptyField(&'static str),
     #[error("non-finite number in `{0}`")]
     NonFinite(&'static str),
+    #[error("out-of-range value in `{0}`")]
+    OutOfRange(&'static str),
     #[error("candidate `{0}` has no evaluations")]
     MissingEvaluations(String),
     #[error("unsupported schema version {0}; expected {CURRENT_SCHEMA_VERSION}")]
@@ -84,6 +86,22 @@ pub struct LedgerRecord {
     pub recorded_at: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub migration_notes: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub inspiration_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_sketch: Option<DiffSketch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_genealogy: Option<FailureGenealogy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_propensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub niche_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -126,6 +144,175 @@ pub struct EvaluationRecord {
     pub wall_seconds: Option<f64>,
     #[serde(default)]
     pub gpu_seconds: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "is_zero_u8"
+    )]
+    pub fidelity_rung: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity_fraction: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub case_deltas: Vec<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub regime_deltas: BTreeMap<String, f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "PairingSchedule::is_unpaired"
+    )]
+    pub pairing: PairingSchedule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_mb: Option<f64>,
+}
+
+/// Evaluation pairing schedule for paired common-random-numbers (CRN) runs.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingSchedule {
+    #[default]
+    Unpaired,
+    PairedSequential,
+    AbbaInterleaved,
+}
+
+impl PairingSchedule {
+    /// Return true when the evaluation did not use a paired CRN schedule.
+    pub fn is_unpaired(&self) -> bool {
+        matches!(self, Self::Unpaired)
+    }
+}
+
+/// File- and line-range coordinates of one diff hunk against the base artifact.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HunkLocus {
+    pub file: String,
+    pub base_start: u32,
+    pub base_len: u32,
+    pub add_len: u32,
+}
+
+/// Structural diff fingerprint combining hunk loci, winnowing hashes, and symbol def/use sets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffSketch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_artifact_hash: Option<String>,
+    pub patch_sha256: String,
+    #[serde(default)]
+    pub added_tokens_count: u32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hunks: Vec<HunkLocus>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub winnow_skel: Vec<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub winnow_lit: Vec<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub smh64: Vec<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub global_defs: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub global_uses: Vec<String>,
+}
+
+/// Structured category for why a candidate failed or was constrained out.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureConstraintKind {
+    #[default]
+    InvariantViolated,
+    RegimeRegression,
+    ResourceCeiling,
+    NegativeEpistasis,
+    NoiseFloorSaturated,
+}
+
+/// Structured failure genealogy linking a failure mode to cases, limits, or code fingerprints.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FailureGenealogy {
+    pub kind: FailureConstraintKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_observed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_family: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub winnow_core: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl Default for EvaluationRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            metric_name: default_metric_name(),
+            seed: None,
+            round: None,
+            day_index: None,
+            value: None,
+            baseline_value: None,
+            delta: None,
+            cost_units: default_cost(),
+            input_tokens: None,
+            cache_read_input_tokens: None,
+            output_tokens: None,
+            reasoning_output_tokens: None,
+            eval_calls_attempted: None,
+            eval_calls_billed: None,
+            failed_calls: None,
+            wall_seconds: None,
+            gpu_seconds: None,
+            fidelity_rung: 0,
+            fidelity_fraction: None,
+            case_deltas: Vec::new(),
+            regime_deltas: BTreeMap::new(),
+            pairing: PairingSchedule::Unpaired,
+            peak_memory_mb: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -172,12 +359,39 @@ pub enum Origin {
 
 impl EvaluationRecord {
     /// Return the paired improvement delta without fabricating a value when
-    /// both an explicit delta and a value/baseline pair are absent.
+    /// an explicit delta, a value/baseline pair, and per-case deltas are all absent.
     pub fn resolved_delta(&self) -> Option<f64> {
-        self.delta.or(match (self.value, self.baseline_value) {
-            (Some(value), Some(baseline)) => Some(value - baseline),
-            _ => None,
-        })
+        self.delta
+            .or(match (self.value, self.baseline_value) {
+                (Some(value), Some(baseline)) => Some(value - baseline),
+                _ => None,
+            })
+            .or_else(|| {
+                (!self.case_deltas.is_empty())
+                    .then(|| self.case_deltas.iter().sum::<f64>() / self.case_deltas.len() as f64)
+            })
+    }
+
+    /// Return the unbiased within-evaluation sample variance and degrees of
+    /// freedom (`n - 1`) across per-case deltas when at least two finite
+    /// case deltas are present.
+    pub fn within_eval_variance(&self) -> Option<(f64, usize)> {
+        let n = self.case_deltas.len();
+        if n < 2 || !self.case_deltas.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mean = self.case_deltas.iter().sum::<f64>() / n as f64;
+        let sse = self
+            .case_deltas
+            .iter()
+            .map(|v| {
+                let diff = v - mean;
+                diff * diff
+            })
+            .sum::<f64>();
+        let df = n - 1;
+        let variance = sse / df as f64;
+        variance.is_finite().then_some((variance, df))
     }
 
     /// Compute replay cost from real usage when present, otherwise fall back
@@ -253,6 +467,28 @@ impl LedgerRecord {
         if self.evaluations.is_empty() {
             return Err(ModelError::MissingEvaluations(self.candidate_id.clone()));
         }
+        if let Some(propensity) = self.selection_propensity {
+            if !propensity.is_finite() {
+                return Err(ModelError::NonFinite("selection_propensity"));
+            }
+            if propensity <= 0.0 || propensity > 1.0 {
+                return Err(ModelError::OutOfRange("selection_propensity"));
+            }
+        }
+        if let Some(genealogy) = &self.failure_genealogy {
+            for (field, value) in [
+                ("failure_genealogy.worst_delta", genealogy.worst_delta),
+                (
+                    "failure_genealogy.resource_observed",
+                    genealogy.resource_observed,
+                ),
+                ("failure_genealogy.resource_limit", genealogy.resource_limit),
+            ] {
+                if value.is_some_and(|number| !number.is_finite()) {
+                    return Err(ModelError::NonFinite(field));
+                }
+            }
+        }
         for evaluation in &self.evaluations {
             for (field, value) in [
                 ("value", evaluation.value),
@@ -264,6 +500,36 @@ impl LedgerRecord {
             ] {
                 if value.is_some_and(|number| !number.is_finite()) {
                     return Err(ModelError::NonFinite(field));
+                }
+            }
+            if evaluation
+                .case_deltas
+                .iter()
+                .any(|value| !value.is_finite())
+            {
+                return Err(ModelError::NonFinite("case_deltas"));
+            }
+            if evaluation
+                .regime_deltas
+                .values()
+                .any(|value| !value.is_finite())
+            {
+                return Err(ModelError::NonFinite("regime_deltas"));
+            }
+            if let Some(fraction) = evaluation.fidelity_fraction {
+                if !fraction.is_finite() {
+                    return Err(ModelError::NonFinite("fidelity_fraction"));
+                }
+                if fraction <= 0.0 || fraction > 1.0 {
+                    return Err(ModelError::OutOfRange("fidelity_fraction"));
+                }
+            }
+            if let Some(memory_mb) = evaluation.peak_memory_mb {
+                if !memory_mb.is_finite() {
+                    return Err(ModelError::NonFinite("peak_memory_mb"));
+                }
+                if memory_mb < 0.0 {
+                    return Err(ModelError::OutOfRange("peak_memory_mb"));
                 }
             }
             if evaluation.cost_units < 0.0 {
@@ -616,10 +882,40 @@ fn collect_ledger_field_hints(value: &serde_json::Value) -> Vec<String> {
         ("artifact_hash", "opt_string"),
         ("parent_id", "opt_string"),
         ("route_family_id", "opt_string"),
+        ("diff_lines", "u64"),
+        ("selection_propensity", "number"),
+        ("niche_id", "opt_string"),
     ] {
         if let Some(v) = obj.get(field) {
             if let Some(msg) = check_field_type(field, v, expected) {
                 hints.push(msg);
+            }
+        }
+    }
+    if let Some(v) = obj.get("inspiration_ids") {
+        if !v.is_null() && !v.is_array() {
+            hints.push(format!(
+                "field 'inspiration_ids': expected array or null, got {}",
+                json_type(v)
+            ));
+        } else if let Some(arr) = v.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                if !item.is_string() {
+                    hints.push(format!(
+                        "field 'inspiration_ids[{idx}]': expected string, got {}",
+                        json_type(item)
+                    ));
+                }
+            }
+        }
+    }
+    for ofield in ["diff_sketch", "failure_genealogy"] {
+        if let Some(v) = obj.get(ofield) {
+            if !v.is_null() && !v.is_object() {
+                hints.push(format!(
+                    "field '{ofield}': expected object or null, got {}",
+                    json_type(v)
+                ));
             }
         }
     }
@@ -678,6 +974,8 @@ fn collect_ledger_field_hints(value: &serde_json::Value) -> Vec<String> {
                     "baseline_value",
                     "wall_seconds",
                     "gpu_seconds",
+                    "fidelity_fraction",
+                    "peak_memory_mb",
                 ] {
                     if let Some(v) = eobj.get(nfield) {
                         if !v.is_null() && !v.is_number() {
@@ -685,6 +983,56 @@ fn collect_ledger_field_hints(value: &serde_json::Value) -> Vec<String> {
                                 "field '{prefix}.{nfield}': expected number or null, got {}",
                                 json_type(v)
                             ));
+                        }
+                    }
+                }
+                if let Some(v) = eobj.get("fidelity_rung") {
+                    if !v.is_null() && !v.is_u64() {
+                        hints.push(format!(
+                            "field '{prefix}.fidelity_rung': expected non-negative integer or null, got {}",
+                            json_type(v)
+                        ));
+                    }
+                }
+                if let Some(v) = eobj.get("pairing") {
+                    if !v.is_null() && !v.is_string() {
+                        hints.push(format!(
+                            "field '{prefix}.pairing': expected string or null, got {}",
+                            json_type(v)
+                        ));
+                    }
+                }
+                if let Some(v) = eobj.get("case_deltas") {
+                    if !v.is_null() && !v.is_array() {
+                        hints.push(format!(
+                            "field '{prefix}.case_deltas': expected array or null, got {}",
+                            json_type(v)
+                        ));
+                    } else if let Some(arr) = v.as_array() {
+                        for (case_idx, case_val) in arr.iter().enumerate() {
+                            if !case_val.is_number() {
+                                hints.push(format!(
+                                    "field '{prefix}.case_deltas[{case_idx}]': expected number, got {}",
+                                    json_type(case_val)
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(v) = eobj.get("regime_deltas") {
+                    if !v.is_null() && !v.is_object() {
+                        hints.push(format!(
+                            "field '{prefix}.regime_deltas': expected object or null, got {}",
+                            json_type(v)
+                        ));
+                    } else if let Some(map) = v.as_object() {
+                        for (regime, rval) in map {
+                            if !rval.is_number() {
+                                hints.push(format!(
+                                    "field '{prefix}.regime_deltas.{regime}': expected number, got {}",
+                                    json_type(rval)
+                                ));
+                            }
                         }
                     }
                 }
@@ -708,6 +1056,7 @@ fn check_field_type(path: &str, value: &serde_json::Value, expected: &str) -> Op
     }
     let ok = match expected {
         "u64" => value.is_u64(),
+        "number" => value.is_number(),
         "bool" => value.is_boolean(),
         "string" | "opt_string" => value.is_string(),
         _ => true,
@@ -798,6 +1147,11 @@ pub fn stable_id(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}-{}", &digest[..32])
 }
 
+/// Predicate for `#[serde(skip_serializing_if = "is_zero_u8")]` so default zero fields are omitted.
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 fn default_schema_version() -> u8 {
     CURRENT_SCHEMA_VERSION
 }
@@ -831,23 +1185,9 @@ pub(crate) fn current_test_record(candidate_id: &str, name: &str) -> LedgerRecor
         mechanism: MechanismRecord::default(),
         evaluations: vec![EvaluationRecord {
             id: format!("{candidate_id}:eval-0"),
-            metric_name: "gain_pct".to_string(),
-            seed: None,
             round: Some(1),
-            day_index: None,
-            value: None,
-            baseline_value: None,
             delta: Some(1.0),
-            cost_units: 1.0,
-            input_tokens: None,
-            cache_read_input_tokens: None,
-            output_tokens: None,
-            reasoning_output_tokens: None,
-            eval_calls_attempted: None,
-            eval_calls_billed: None,
-            failed_calls: None,
-            wall_seconds: None,
-            gpu_seconds: None,
+            ..EvaluationRecord::default()
         }],
         submitted: false,
         rejected: false,
@@ -860,6 +1200,12 @@ pub(crate) fn current_test_record(candidate_id: &str, name: &str) -> LedgerRecor
         actor: None,
         recorded_at: None,
         migration_notes: Vec::new(),
+        inspiration_ids: Vec::new(),
+        diff_lines: None,
+        diff_sketch: None,
+        failure_genealogy: None,
+        selection_propensity: None,
+        niche_id: None,
     }
 }
 
@@ -981,5 +1327,144 @@ mod tests {
         assert!(is_generic_placeholder_name("NO-GO"));
         assert!(!is_generic_placeholder_name("paged-block-table"));
         assert!(!is_generic_placeholder_name("seenBA"));
+    }
+
+    #[test]
+    fn existing_multi_world_v2_ledger_preserves_valid_hash_chain() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/multi_world_noisy_ledger.jsonl");
+        let records = crate::load_ledger(&path).expect("v2 example ledger should load cleanly");
+        assert!(!records.is_empty());
+        let report = crate::chain::verify_chain(&records);
+        assert_eq!(
+            report.status,
+            crate::chain::ChainStatus::Valid,
+            "hash chain errors: {:?}",
+            report.errors
+        );
+        assert_eq!(report.hashed_records, records.len());
+    }
+
+    #[test]
+    fn case_deltas_compute_resolved_delta_and_within_eval_variance() {
+        let mut eval = EvaluationRecord {
+            id: "c1:e0".to_string(),
+            case_deltas: vec![1.0, 3.0, 5.0],
+            ..EvaluationRecord::default()
+        };
+        assert_eq!(eval.resolved_delta(), Some(3.0));
+        assert_eq!(eval.within_eval_variance(), Some((4.0, 2)));
+
+        // Explicit delta still takes precedence over case_deltas.
+        eval.delta = Some(9.5);
+        assert_eq!(eval.resolved_delta(), Some(9.5));
+
+        // Single-case or non-finite case_deltas yield None for within-eval variance.
+        let single = EvaluationRecord {
+            id: "c1:e1".to_string(),
+            case_deltas: vec![2.5],
+            ..EvaluationRecord::default()
+        };
+        assert_eq!(single.resolved_delta(), Some(2.5));
+        assert_eq!(single.within_eval_variance(), None);
+
+        let non_finite = EvaluationRecord {
+            id: "c1:e2".to_string(),
+            case_deltas: vec![1.0, f64::NAN],
+            ..EvaluationRecord::default()
+        };
+        assert_eq!(non_finite.within_eval_variance(), None);
+    }
+
+    #[test]
+    fn validates_new_v3_fields_for_finiteness_and_ranges() {
+        let base = current_test_record("c1", "cand");
+        assert!(base.validate().is_ok());
+
+        // Non-finite case_deltas rejected.
+        let mut bad_case = base.clone();
+        bad_case.evaluations[0].case_deltas = vec![1.0, f64::INFINITY];
+        assert_eq!(
+            bad_case.validate(),
+            Err(ModelError::NonFinite("case_deltas"))
+        );
+
+        // Non-finite regime_deltas rejected.
+        let mut bad_regime = base.clone();
+        bad_regime.evaluations[0]
+            .regime_deltas
+            .insert("long_ctx".to_string(), f64::NAN);
+        assert_eq!(
+            bad_regime.validate(),
+            Err(ModelError::NonFinite("regime_deltas"))
+        );
+
+        // fidelity_fraction must be finite and in (0.0, 1.0].
+        for (value, expected) in [
+            (f64::NAN, Err(ModelError::NonFinite("fidelity_fraction"))),
+            (0.0, Err(ModelError::OutOfRange("fidelity_fraction"))),
+            (-0.25, Err(ModelError::OutOfRange("fidelity_fraction"))),
+            (1.01, Err(ModelError::OutOfRange("fidelity_fraction"))),
+            (0.25, Ok(())),
+            (1.0, Ok(())),
+        ] {
+            let mut rec = base.clone();
+            rec.evaluations[0].fidelity_fraction = Some(value);
+            assert_eq!(rec.validate(), expected, "fidelity_fraction={value}");
+        }
+
+        // peak_memory_mb must be finite and >= 0.0.
+        for (value, expected) in [
+            (f64::INFINITY, Err(ModelError::NonFinite("peak_memory_mb"))),
+            (-0.1, Err(ModelError::OutOfRange("peak_memory_mb"))),
+            (0.0, Ok(())),
+            (4096.5, Ok(())),
+        ] {
+            let mut rec = base.clone();
+            rec.evaluations[0].peak_memory_mb = Some(value);
+            assert_eq!(rec.validate(), expected, "peak_memory_mb={value}");
+        }
+
+        // selection_propensity must be finite and in (0.0, 1.0].
+        for (value, expected) in [
+            (
+                f64::NEG_INFINITY,
+                Err(ModelError::NonFinite("selection_propensity")),
+            ),
+            (0.0, Err(ModelError::OutOfRange("selection_propensity"))),
+            (-0.5, Err(ModelError::OutOfRange("selection_propensity"))),
+            (1.5, Err(ModelError::OutOfRange("selection_propensity"))),
+            (0.5, Ok(())),
+            (1.0, Ok(())),
+        ] {
+            let mut rec = base.clone();
+            rec.selection_propensity = Some(value);
+            assert_eq!(rec.validate(), expected, "selection_propensity={value}");
+        }
+    }
+
+    #[test]
+    fn default_new_fields_are_omitted_from_serialized_json() {
+        let record = current_test_record("c1", "cand");
+        let serialized = serde_json::to_string(&record).expect("serialize record");
+        for omitted in [
+            "inspiration_ids",
+            "diff_lines",
+            "diff_sketch",
+            "failure_genealogy",
+            "selection_propensity",
+            "niche_id",
+            "fidelity_rung",
+            "fidelity_fraction",
+            "case_deltas",
+            "regime_deltas",
+            "pairing",
+            "peak_memory_mb",
+        ] {
+            assert!(
+                !serialized.contains(omitted),
+                "default field `{omitted}` should be omitted from JSON: {serialized}"
+            );
+        }
     }
 }

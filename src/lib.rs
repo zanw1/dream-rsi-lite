@@ -1,17 +1,24 @@
 //! Core data model, auditing, deduplication, noise calibration, and replay for
 //! single-task exploration histories.
 
+pub mod archive;
 pub mod audit;
 pub mod backfill;
 pub mod backtest;
 pub mod brief;
+pub mod cas;
 pub mod chain;
 pub mod cost;
+pub mod crossover;
 pub mod dedup;
+pub mod diff_sketch;
 pub mod dream;
 pub mod drift;
+pub mod harness;
+pub mod hook;
 pub mod intake;
 pub mod legacy;
+pub mod mcp;
 pub mod model;
 pub mod replay;
 pub mod stats;
