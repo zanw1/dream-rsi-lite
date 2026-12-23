@@ -602,11 +602,15 @@ fn has_template_placeholder_prose(mechanism: &MechanismRecord) -> bool {
 
 fn description_tokens(mechanism: &MechanismRecord) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
+    // NOTE: `intervention_point` is a locus, not mechanism prose. Including it here
+    // made parallel siblings editing different symbols of the same file
+    // (`src/worker_target.rs::part_a` vs `::part_b`) score 0.833 description
+    // overlap and get flagged for review despite distinct mechanisms. Locus
+    // similarity is already covered by the diff-sketch channels.
     for field in [
         mechanism.description.as_deref(),
         mechanism.core_operator.as_deref(),
         mechanism.causal_chain.as_deref(),
-        mechanism.intervention_point.as_deref(),
     ]
     .into_iter()
     .flatten()

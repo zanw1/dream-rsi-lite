@@ -464,8 +464,17 @@ pub fn set_protected_readonly(
 /// Capture a complete unified Git diff (including untracked files) against `base_rev`
 /// (defaulting to `HEAD`) using an isolated temporary `GIT_INDEX_FILE` so the
 /// workspace's real `.git/index` is never mutated.
+///
+/// The temporary index is rebuilt with `git read-tree <rev>` instead of copying the
+/// real index: a copied index carries stat-cache entries, and a same-size edit made
+/// within the filesystem timestamp granularity of checkout (e.g. `param = 1` ->
+/// `param = 9`) then looks unchanged to `git add -A`, yielding an intermittently
+/// empty patch (racy-clean stat trust; copying also refreshes the index mtime and
+/// defeats git's own racy-entry smudging). `read-tree` entries have no stat data,
+/// so `add -A` always compares file contents against the base tree.
 pub fn capture_git_diff(workspace: &Path, base_rev: Option<&str>) -> Result<String> {
-    let real_index = git_index_path(workspace)?;
+    // Validate that `workspace` is inside a git repository (also resolves worktrees).
+    let _real_index = git_index_path(workspace)?;
     let tmp_index = std::env::temp_dir().join(format!(
         "dream-rsi-idx-{}-{}.index",
         std::process::id(),
@@ -475,14 +484,27 @@ pub fn capture_git_diff(workspace: &Path, base_rev: Option<&str>) -> Result<Stri
         path: tmp_index.clone(),
     };
 
-    if real_index.is_file() {
-        fs::copy(&real_index, &tmp_index).with_context(|| {
-            format!(
-                "copy git index {} -> {}",
-                real_index.display(),
-                tmp_index.display()
-            )
-        })?;
+    let rev = match base_rev {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            if git_rev_exists(workspace, "HEAD") {
+                "HEAD".to_string()
+            } else {
+                GIT_EMPTY_TREE_SHA1.to_string()
+            }
+        }
+    };
+
+    let read_tree_out = git_command(workspace)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["read-tree", &rev])
+        .output()
+        .context("run git read-tree against temporary index")?;
+    if !read_tree_out.status.success() {
+        bail!(
+            "git read-tree {rev} failed: {}",
+            String::from_utf8_lossy(&read_tree_out.stderr).trim()
+        );
     }
 
     let add_out = git_command(workspace)
@@ -496,17 +518,6 @@ pub fn capture_git_diff(workspace: &Path, base_rev: Option<&str>) -> Result<Stri
             String::from_utf8_lossy(&add_out.stderr).trim()
         );
     }
-
-    let rev = match base_rev {
-        Some(explicit) => explicit.to_string(),
-        None => {
-            if git_rev_exists(workspace, "HEAD") {
-                "HEAD".to_string()
-            } else {
-                GIT_EMPTY_TREE_SHA1.to_string()
-            }
-        }
-    };
 
     let diff_out = git_command(workspace)
         .env("GIT_INDEX_FILE", &tmp_index)
@@ -771,6 +782,17 @@ fn git_command(workspace: &Path) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        // Deterministic internal git behavior: user global/system config
+        // (diff.external, color, autocrlf, hooksPath, fsmonitor, ...) must not
+        // change patch capture or worktree handling across machines/tests.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .stdin(Stdio::null());
     cmd
 }

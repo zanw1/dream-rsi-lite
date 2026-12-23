@@ -4236,6 +4236,17 @@ fn git_command(workspace: &Path) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        // Deterministic internal git behavior: user global/system config
+        // (diff.external, color, autocrlf, hooksPath, fsmonitor, ...) must not
+        // change patch capture or worktree handling across machines/tests.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .stdin(Stdio::null());
     cmd
 }
@@ -4831,14 +4842,18 @@ fi
 
         // Tiny shell mutator using direct `$DREAM_RSI_SLOT` & `$DREAM_RSI_FOCUS_LOCUS` env vars
         // (zero fragile grep/PWD parsing), writes `$DREAM_RSI_META_OUT`, and exits 0 without eval.
+        // The two slots must implement genuinely distinct mechanisms at distinct loci:
+        // editing the same line to a different numeric value (`param = 9` vs `param = 2`)
+        // is an unattributed parameter sweep, which the admission gate correctly flags
+        // for review instead of committing both (see intake diff_param_sweep).
         let mutator_cmd = r#"
 [ -n "$DREAM_RSI_FOCUS_LOCUS" ] || exit 9
 if [ "$DREAM_RSI_SLOT" = "0" ]; then
   printf 'line1\nline2\nparam = 9\nline4\n' > src/algo.txt
   printf '{"name":"slot0-fast","signature":"slot0-fast","core_operator":"op-a"}' > "$DREAM_RSI_META_OUT"
 else
-  printf 'line1\nline2\nparam = 2\nline4\n' > src/algo.txt
-  printf '{"name":"slot1-alt","signature":"slot1-alt","core_operator":"op-b"}' > "$DREAM_RSI_META_OUT"
+  printf 'cache_capacity = 4096\ncache_policy = "lru-segmented"\neviction_batch = 64\n' > src/cache.txt
+  printf '{"name":"slot1-cache","signature":"slot1-segmented-lru-cache","core_operator":"op-b-segmented-cache"}' > "$DREAM_RSI_META_OUT"
 fi
 "#;
 
@@ -4947,7 +4962,11 @@ fi
             .iter()
             .find(|r| r.deduplicated)
             .expect("one slot must be deduplicated");
-        assert_eq!(dedup_slot.eval_status, Some(EvalStatus::AdmissionRejected));
+        assert_eq!(
+            dedup_slot.eval_status,
+            Some(EvalStatus::AdmissionRejected),
+            "{report:?}"
+        );
         assert!(dedup_slot.error.is_none());
         let reason = dedup_slot.dedup_reason.as_deref().unwrap_or("");
         assert!(
